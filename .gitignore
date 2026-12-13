@@ -1,0 +1,10 @@
+# secrets
+.env
+.env.*
+!.env.example
+
+# local state
+.venv/
+__pycache__/
+*.pyc
+data/
