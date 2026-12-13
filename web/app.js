@@ -84,34 +84,27 @@
   const EMPTY = fc([]);
 
   // ------------------------------------------------------------------ map
+  // Basemap: OpenFreeMap's dark vector style (free, no key). If it cannot be reached,
+  // fall back to Esri's dark grey raster tiles.
+  const FALLBACK_STYLE = {
+    version: 8,
+    sources: { base: { type: 'raster', tileSize: 256, maxzoom: 16, tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'], attribution: 'Esri, HERE, Garmin, © OpenStreetMap contributors' } },
+    layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#04060a' } }, { id: 'base', type: 'raster', source: 'base' }],
+  };
   const map = new maplibregl.Map({
     container: 'map',
-    style: {
-      version: 8,
-      sources: {
-        dark: {
-          type: 'raster', tileSize: 256, maxzoom: 20,
-          tiles: ['a', 'b', 'c', 'd'].map((s) => `https://${s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png`),
-          attribution: '© OpenStreetMap contributors © CARTO',
-        },
-        sat: {
-          type: 'raster', tileSize: 256, maxzoom: 19,
-          tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'],
-          attribution: 'Imagery © Esri and its data providers',
-        },
-      },
-      layers: [
-        { id: 'bg', type: 'background', paint: { 'background-color': '#04060a' } },
-        { id: 'dark', type: 'raster', source: 'dark', paint: { 'raster-opacity': 0.92, 'raster-contrast': 0.1 } },
-        { id: 'sat', type: 'raster', source: 'sat', layout: { visibility: 'none' }, paint: { 'raster-saturation': -0.45, 'raster-brightness-max': 0.72 } },
-      ],
-    },
+    style: 'https://tiles.openfreemap.org/styles/dark',
     center: [-98.5, 39.3], zoom: 3.5, pitch: 0, maxPitch: 70, attributionControl: { compact: true },
     preserveDrawingBuffer: params.has('hold'), // only needed so headless screenshots capture the canvas
   });
   map.addControl(new maplibregl.NavigationControl({ showCompass: true, visualizePitch: true }), 'bottom-right');
 
-  map.on('load', () => {
+  let ticking = false;
+  function addOverlays() {
+    if (map.getSource('ring')) return;
+    if (map.getLayer('building')) map.setPaintProperty('building', 'fill-opacity', 0.25);
+    map.addSource('sat', { type: 'raster', tileSize: 256, maxzoom: 19, tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'], attribution: 'Imagery © Esri and its data providers' });
+    map.addLayer({ id: 'sat', type: 'raster', source: 'sat', layout: { visibility: state.sat ? 'visible' : 'none' }, paint: { 'raster-saturation': -0.45, 'raster-brightness-max': 0.72 } });
     for (const id of ['ring', 'beam', 'pulse', 'buildings', 'cone', 'rays', 'frames', 'tracers']) {
       map.addSource(id, { type: 'geojson', data: EMPTY });
     }
@@ -123,7 +116,7 @@
       id: 'bld-3d', type: 'fill-extrusion', source: 'buildings',
       paint: {
         'fill-extrusion-color': ['match', ['get', 'role'], 'premises', '#f5a623', 'selected', '#ffd27a', 'tenant', '#15414a', '#18212f'],
-        'fill-extrusion-height': ['get', 'h'], 'fill-extrusion-base': 0, 'fill-extrusion-opacity': 0.8,
+        'fill-extrusion-height': ['get', 'h'], 'fill-extrusion-base': 0, 'fill-extrusion-opacity': state.sat ? 0.55 : 0.8,
       },
     });
     map.addLayer({
@@ -136,8 +129,13 @@
     map.addLayer({ id: 'tracers', type: 'circle', source: 'tracers', paint: { 'circle-radius': 3.6, 'circle-color': '#ffd27a', 'circle-blur': 0.35, 'circle-opacity': ['get', 'o'] } });
     state.mapReady = true;
     renderMap();
-    requestAnimationFrame(tick);
-  });
+    if (!ticking) { ticking = true; requestAnimationFrame(tick); }
+  }
+  map.on('style.load', addOverlays);
+  let fallbackTried = false;
+  setTimeout(() => {
+    if (!state.mapReady && !fallbackTried) { fallbackTried = true; map.setStyle(FALLBACK_STYLE); }
+  }, 8000);
 
   if (params.has('hold')) { // dev aid: report what the GL canvas is doing
     setTimeout(() => {
@@ -194,7 +192,7 @@
         if (it.text) g.textContent = it.text;
         el.appendChild(g);
         el.style.animationDelay = `${Math.min(fresh++, 30) * 35}ms`;
-        el.addEventListener('click', (ev) => { ev.stopPropagation(); select(it.type, it.id, false); });
+        el.addEventListener('click', (ev) => { ev.stopPropagation(); select(it.type, it.id, true); });
         const marker = new maplibregl.Marker({ element: el, anchor: it.anchor || 'center' }).setLngLat([it.lon, it.lat]).addTo(map);
         m = { marker, el };
         markers.set(it.key, m);
@@ -260,6 +258,7 @@
   // Per-frame effects: radar beam, crash pulse, sight-line tracers, slow orbit.
   let lastTs = 0;
   let beamCleared = true;
+  let tracersCleared = true;
   function tick(ts) {
     const dt = Math.min(100, ts - lastTs);
     lastTs = ts;
@@ -292,8 +291,10 @@
           }
         });
         map.getSource('tracers').setData(fc(dots));
-      } else if (map.getSource('tracers')._data !== EMPTY) {
+        tracersCleared = false;
+      } else if (!tracersCleared) {
         map.getSource('tracers').setData(EMPTY);
+        tracersCleared = true;
       }
     }
     requestAnimationFrame(tick);
@@ -366,7 +367,7 @@
   function renderKeys() {
     const c = state.config;
     const chip = (on, label) => `<span class="chip ${on ? 'on' : 'off'}">${label} ${on ? 'ON' : 'OFF'}</span>`;
-    $('keys').innerHTML = chip(true, 'MAP') + chip(true, 'DOT CAMS') + chip(c.mapillary, 'IMAGERY') + chip(c.vision, 'VISION');
+    $('keys').innerHTML = chip(true, 'MAP') + chip(true, 'DOT CAMS') + chip(c.westkite, 'PARCELS') + chip(c.mapillary, 'IMAGERY') + chip(c.vision, 'VISION');
   }
 
   function renderFeed(events) {
@@ -561,6 +562,14 @@
         ['LINE OF SIGHT', `<span class="mono">bearing ${Math.round(c.bearing)}°${c.range_m != null ? `, ${Math.round(c.range_m)} m from the photo position` : ''}</span>`],
         ['PHOTO', `${esc(c.frame.provider || '')} ${c.frame.captured ? `· taken ${esc(c.frame.captured)}` : ''} ${link(c.frame.viewer_url, 'open original')}`],
       ])}</div>
+      ${p.parcel ? `<div class="pad"><div class="kicker">COUNTY PARCEL RECORD</div>${kv([
+        ['OWNER OF RECORD', p.parcel.owner_name ? `<b>${esc(p.parcel.owner_name)}</b>` : ''],
+        ['OWNER MAILS AT', p.parcel.owner_mailing_address ? `${esc(p.parcel.owner_mailing_address)}${p.parcel.absentee_owner ? '<div style="color:var(--amber);font-size:11px;margin-top:2px">Owner is elsewhere: send the letter to both addresses.</div>' : ''}` : ''],
+        ['LAND USE', esc([p.parcel.use, p.parcel.subtype].filter(Boolean).join(' · '))],
+        ['BUILT', p.parcel.year_built ? esc(p.parcel.year_built) : ''],
+        ['PARCEL', esc([p.parcel.apn && `APN ${p.parcel.apn}`, p.parcel.county && `${p.parcel.county} County`].filter(Boolean).join(', '))],
+        ['RECORD', link(p.parcel.url, 'West Kite parcel record')],
+      ])}</div>` : ''}
       <div class="pad"><div class="kicker">ADDRESS SOURCE</div><p class="lead" style="margin:0">${esc(p.address_source || 'No address source found')}</p></div>
       ${p.tenants.length ? `<div class="pad"><div class="kicker">BUSINESSES AT THIS BUILDING</div>${p.tenants.map((t) => `<div style="margin-bottom:6px"><b>${esc(t.name)}</b> <span class="mono" style="color:var(--dim)">${esc(t.phone)}</span> ${link(t.website, hostOf(t.website))}</div>`).join('')}</div>` : ''}`;
   }
@@ -576,7 +585,8 @@
         ['WEBSITE', link(b.website, hostOf(b.website))],
         ['EMAIL', esc(b.email)],
         ['HOURS', esc(b.opening_hours)],
-        ['RECORD', link(b.osm_url, 'OpenStreetMap entry')],
+        ['CONTACT FROM', esc(b.contact_source)],
+        ['LISTED BY', `${esc(b.source || 'OpenStreetMap')} ${link(b.osm_url, 'open entry')}`],
       ])}</div>
       <div class="pad actions"><button class="btn" data-copy="${esc(b.address_text)}">COPY ADDRESS</button></div>`;
   }
@@ -616,6 +626,72 @@
       <div class="pad">${kv([['MODEL SAW', esc(c.what_i_see)], ['CONFIDENCE', pct(c.confidence)], ['PHOTO', link(c.frame.viewer_url, 'open original')]])}</div>`;
   }
 
+  // ------------------------------------------------------------------ dive to a camera
+  // Selecting a camera flies the map down its line of sight, then opens a viewfinder
+  // with what that camera saw (the evidence photo, or the agency's live snapshot).
+  function hideFinder() {
+    $('finder').hidden = true;
+    clearInterval(state.finderTimer);
+    clearInterval(state.finderClock);
+  }
+  function showFinder(t) {
+    if (!t.img) return;
+    const f = $('finder');
+    f.className = `finder ${t.tone || ''}`;
+    f.hidden = false;
+    f.style.animation = 'none'; void f.offsetWidth; f.style.animation = '';
+    $('finder-title').textContent = t.title;
+    $('finder-cap').textContent = t.sub || '';
+    const img = $('finder-img');
+    img.src = t.img;
+    f.dataset.open = t.open || t.img;
+    const clock = () => { $('finder-clock').textContent = `${new Date().toISOString().slice(11, 19)} UTC`; };
+    clock();
+    clearInterval(state.finderClock); state.finderClock = setInterval(clock, 1000);
+    clearInterval(state.finderTimer);
+    if (t.live) { // agencies refresh their snapshot every few seconds: keep the viewfinder current
+      state.finderTimer = setInterval(() => {
+        const next = new Image();
+        const u = `${t.img}${t.img.includes('?') ? '&' : '?'}_=${Date.now()}`;
+        next.onload = () => { img.src = u; };
+        next.referrerPolicy = 'no-referrer';
+        next.src = u;
+      }, 6000);
+    }
+  }
+  function dive(t) {
+    state.userMoved = true;
+    hideFinder();
+    const wrap = $('mapwrap');
+    wrap.classList.remove('diving'); void wrap.offsetWidth; wrap.classList.add('diving');
+    $('reticle-text').textContent = t.live ? 'ACQUIRING FEED' : 'ACQUIRING TARGET';
+    map.flyTo({ center: [t.lon, t.lat], zoom: t.zoom || 19.2, pitch: state.three ? 66 : 0, bearing: t.bearing == null ? map.getBearing() : t.bearing, duration: 2000, curve: 1.5, essential: true });
+    clearTimeout(state.diveTimer);
+    state.diveTimer = setTimeout(() => { wrap.classList.remove('diving'); showFinder(t); }, 2050);
+  }
+  function diveTarget(type, id) {
+    const d = state.data;
+    if (type === 'premises') {
+      const p = d.premises.find((x) => x.id === id);
+      if (!p) return null;
+      const c = p.cameras[0];
+      return { lon: c.lon, lat: c.lat, bearing: c.bearing, img: safeUrl(c.evidence_url), tone: '', title: `TARGET LOCK · ${p.id} · ${c.camera_type.replace(/_/g, ' ').toUpperCase()}`, sub: p.address_text || 'address unresolved' };
+    }
+    if (type === 'street') {
+      const c = d.street_cameras[Number(id)];
+      return c ? { lon: c.lon, lat: c.lat, bearing: c.bearing, img: safeUrl(c.evidence_url), tone: 'violet', title: 'TARGET LOCK · STREET FURNITURE', sub: `${c.camera_type.replace(/_/g, ' ')} camera` } : null;
+    }
+    if (type === 'public') {
+      const c = d.public_cameras.find((x) => x.id === id);
+      return c ? { lon: c.lon, lat: c.lat, bearing: c.bearing_to_site, zoom: 17.6, img: safeUrl(c.image_url), live: true, tone: 'violet', title: `LIVE SNAPSHOT · ${c.agency.toUpperCase()}`, sub: c.name, open: safeUrl(c.image_url) } : null;
+    }
+    if (type === 'lead') {
+      const c = d.osm_cameras.find((x) => x.id === id);
+      return c ? { lon: c.lon, lat: c.lat, bearing: c.direction, img: '', title: '', sub: '' } : null;
+    }
+    return null;
+  }
+
   // ------------------------------------------------------------------ selection + actions
   function select(type, id, fly = true) {
     const same = isSel(type, id);
@@ -624,15 +700,17 @@
     const tabFor = { business: 'businesses', premises: 'premises', public: 'public', street: 'public', lead: 'leads' }[type];
     if (!same && tabFor && tabFor !== state.tab) setTab(tabFor, false);
     renderTable(); renderDetail(); renderMap();
+    if (same) hideFinder();
     if (same || !fly || !state.data) return;
     const d = state.data;
-    const target = type === 'premises' ? d.premises.find((p) => p.id === id) && d.premises.find((p) => p.id === id).cameras[0]
-      : type === 'business' ? d.businesses.find((b) => b.id === id)
-        : type === 'public' ? d.public_cameras.find((c) => c.id === id)
-          : type === 'lead' ? d.osm_cameras.find((c) => c.id === id) : null;
-    if (target) {
-      state.userMoved = true;
-      map.easeTo({ center: [target.lon, target.lat], zoom: Math.max(map.getZoom(), type === 'public' ? 16.2 : 18.3), duration: 900 });
+    id = String(id);
+    if (type === 'business') {
+      hideFinder();
+      const b = d.businesses.find((x) => x.id === id);
+      if (b) { state.userMoved = true; map.easeTo({ center: [b.lon, b.lat], zoom: Math.max(map.getZoom(), 18.3), duration: 900 }); }
+    } else {
+      const t = diveTarget(type, id);
+      if (t) dive(t);
     }
     const row = $('tablewrap').querySelector('tr.sel');
     if (row) row.scrollIntoView({ block: 'nearest' });
@@ -675,14 +753,16 @@
     if (op && op.dataset.open) window.open(op.dataset.open, '_blank', 'noopener');
   });
   document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => setTab(t.dataset.tab)));
+  $('finder-close').addEventListener('click', (e) => { e.stopPropagation(); hideFinder(); });
+  $('finder-view').addEventListener('click', () => { const u = $('finder').dataset.open; if (u) window.open(u, '_blank', 'noopener'); });
 
   // ------------------------------------------------------------------ exports
   function csvRows() {
     const d = state.data;
     if (state.tab === 'businesses') return [['name', 'category', 'distance_m', 'address', 'address_complete', 'address_source', 'phone', 'website', 'email', 'lat', 'lon'],
       ...d.businesses.map((b) => [b.name, b.category, b.distance_m, b.address_text, b.address_complete, b.address_source, b.phone, b.website, b.email, b.lat, b.lon])];
-    if (state.tab === 'premises') return [['id', 'address', 'address_complete', 'address_source', 'kind', 'review', 'confidence', 'camera_type', 'views', 'distance_m', 'checks', 'evidence_image', 'photo_source'],
-      ...d.premises.map((p) => [p.id, p.address_text, p.address_complete, p.address_source, p.kind, p.review, p.confidence, p.cameras[0].camera_type, p.cameras.length, p.distance_m, p.flags.join(' | '), location.origin + p.cameras[0].evidence_url, p.cameras[0].frame.viewer_url])];
+    if (state.tab === 'premises') return [['id', 'address', 'address_complete', 'address_source', 'owner_of_record', 'owner_mailing_address', 'kind', 'review', 'confidence', 'camera_type', 'views', 'distance_m', 'checks', 'evidence_image', 'photo_source'],
+      ...d.premises.map((p) => [p.id, p.address_text, p.address_complete, p.address_source, (p.parcel || {}).owner_name, (p.parcel || {}).owner_mailing_address, p.kind, p.review, p.confidence, p.cameras[0].camera_type, p.cameras.length, p.distance_m, p.flags.join(' | '), location.origin + p.cameras[0].evidence_url, p.cameras[0].frame.viewer_url])];
     if (state.tab === 'public') return [['agency', 'camera', 'distance_m', 'site_direction_from_camera', 'likelihood', 'note', 'snapshot_url', 'lat', 'lon'],
       ...d.public_cameras.map((c) => [c.agency, c.name, c.distance_m, c.site_direction, c.likelihood, c.note, c.image_url, c.lat, c.lon])];
     return [['type', 'zone', 'operator', 'distance_m', 'direction', 'address', 'osm_url'],
@@ -714,6 +794,7 @@
       ${prem.length ? prem.map((p) => `<div class="p"><b>${esc(p.id)} · ${esc(p.address_text || 'Address unresolved')}</b> <span class="m">(${esc(p.review)}, ${pct(p.confidence)} confidence, ${fmtM(p.distance_m)} from the crash)</span>
         <img src="${esc(location.origin + p.cameras[0].evidence_url)}" alt="Evidence">
         <div class="m">Camera: ${esc(p.cameras[0].camera_type.replace(/_/g, ' '))}. ${esc(p.cameras[0].what_i_see)} Address source: ${esc(p.address_source || 'none')}. Photo: ${esc(p.cameras[0].frame.viewer_url || '')}</div>
+        ${p.parcel && p.parcel.owner_name ? `<div class="m">Owner of record: ${esc(p.parcel.owner_name)}${p.parcel.owner_mailing_address ? `, mails at ${esc(p.parcel.owner_mailing_address)}` : ''}</div>` : ''}
         ${p.flags.map((f) => `<div class="w">Check: ${esc(f)}</div>`).join('')}</div>`).join('') : '<p>No premises with a camera visible in street-level imagery.</p>'}
       <h2>List 1. Businesses within ${Math.round(d.site.radius_m)} m (${d.businesses.length})</h2>
       <table><tr><th>Business</th><th>Mailing address</th><th>Phone</th><th>Website / email</th><th>Dist</th></tr>${d.businesses.map((b) => `<tr><td>${esc(b.name)}<div class="m">${esc(b.category)}</div></td><td>${esc(b.address_text)}${b.address_complete ? '' : '<div class="w">incomplete</div>'}</td><td>${esc(b.phone)}</td><td>${esc(b.website)} ${esc(b.email)}</td><td>${fmtM(b.distance_m)}</td></tr>`).join('')}</table>
@@ -761,6 +842,7 @@
     $('feed').innerHTML = '';
     for (const [, m] of markers) m.marker.remove();
     markers.clear();
+    hideFinder();
   }
 
   function flyToSite(lat, lon, radius) {
@@ -801,7 +883,7 @@
       map.jumpTo({ center: [s.lon, s.lat], zoom: 17.5 - Math.log2(s.radius_m / 100), pitch: state.three ? 56 : 0, bearing: -18 });
       if (payload.status === 'running') poll();
       const sel = params.get('sel');
-      if (sel && sel.includes(':')) { const [t, i] = sel.split(':'); select(t, i, false); }
+      if (sel && sel.includes(':')) { const k = sel.indexOf(':'); setTimeout(() => select(sel.slice(0, k), sel.slice(k + 1), params.has('dive')), 1200); }
     } catch (e) { /* unknown case id */ }
   }
 
@@ -847,6 +929,7 @@
   $('btn-sat').addEventListener('click', () => {
     state.sat = !state.sat;
     $('btn-sat').classList.toggle('on', state.sat);
+    if (!state.mapReady) return;
     map.setLayoutProperty('sat', 'visibility', state.sat ? 'visible' : 'none');
     map.setPaintProperty('bld-3d', 'fill-extrusion-opacity', state.sat ? 0.55 : 0.8);
   });
@@ -860,6 +943,7 @@
     const lines = [
       ['MAP DATA · OPENSTREETMAP', true, 'ONLINE'],
       [`PUBLIC TRAFFIC CAMERAS · ${(c.covered_states || []).length} STATES`, true, 'ONLINE'],
+      ['PARCELS + BUSINESS LISTINGS · WEST KITE', !!c.westkite, c.westkite ? 'ONLINE' : 'NO KEY'],
       ['STREET-LEVEL PHOTOS · MAPILLARY', !!c.mapillary, c.mapillary ? 'ONLINE' : 'NO TOKEN'],
       [`CAMERA DETECTION · ${(c.vision_model || 'CLAUDE').toUpperCase()}`, !!c.vision, c.vision ? 'ONLINE' : 'NO KEY'],
     ];

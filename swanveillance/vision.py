@@ -15,6 +15,8 @@ import base64
 import io
 import json
 import math
+import subprocess
+import tempfile
 import threading
 from pathlib import Path
 from typing import Optional
@@ -173,8 +175,58 @@ def _supports_fallbacks(model: str) -> bool:
     return model.startswith(("claude-opus-5", "claude-fable-5", "claude-mythos-5", "claude-sonnet-5-5"))
 
 
+def _ask_cli(img: Image.Image, prompt: str, schema: dict) -> Optional[dict]:
+    """The same structured vision call through the Claude Code CLI, using the
+    login already on this machine. Slower than the API; meant for when no API
+    key is configured."""
+    message = {"type": "user", "message": {"role": "user", "content": [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": _jpeg_b64(img)}},
+        {"type": "text", "text": prompt},
+    ]}}
+    cmd = [config.CLAUDE_CLI, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+           "--model", config.VISION_CLI_MODEL, "--effort", config.VISION_EFFORT, "--system-prompt", SYSTEM,
+           "--tools", "", "--json-schema", json.dumps(schema), "--strict-mcp-config", "--no-session-persistence",
+           "--disable-slash-commands"]
+    try:
+        proc = subprocess.run(cmd, input=json.dumps(message) + "\n", capture_output=True, text=True, timeout=300,
+                              cwd=tempfile.gettempdir())
+    except subprocess.TimeoutExpired as exc:
+        raise VisionError("Claude CLI timed out on a photo.") from exc
+    except OSError as exc:
+        raise VisionError(f"Claude CLI could not be started: {exc}") from exc
+    result = None
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if event.get("type") == "result":
+            result = event
+    if result is None:
+        raise VisionError(f"Claude CLI gave no result (exit {proc.returncode}): {(proc.stderr or proc.stdout)[-200:].strip()}")
+    if result.get("is_error"):
+        raise VisionError(f"Claude CLI error: {str(result.get('result'))[:200]}")
+    structured = result.get("structured_output")
+    if isinstance(structured, dict):
+        return structured
+    text = str(result.get("result") or "").strip()
+    if text.startswith("```"):
+        text = text.strip("`").split("\n", 1)[-1] if "\n" in text else text.strip("`")
+        text = text.rsplit("```", 1)[0]
+    start, end = text.find("{"), text.rfind("}")
+    try:
+        return json.loads(text[start:end + 1])
+    except ValueError as exc:
+        raise VisionError("Claude CLI returned unreadable output.") from exc
+
+
 def _ask(img: Image.Image, prompt: str, schema: dict) -> Optional[dict]:
     """One structured vision call. Returns None if the model declined."""
+    if config.vision_backend() == "cli":
+        return _ask_cli(img, prompt, schema)
     kwargs = dict(
         model=config.VISION_MODEL,
         max_tokens=16000,

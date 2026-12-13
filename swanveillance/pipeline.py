@@ -18,7 +18,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 
-from . import config, dot, geocode, imagery, net, osm, vision
+from . import config, dot, geocode, imagery, net, osm, vision, westkite
 from .geo import compass, destination, haversine_m, lateral_offset, point_in_polygon, ray_hit_polygon
 
 PUBLIC_RADIUS_M = 800.0       # traffic cameras sit on tall poles and see a long way
@@ -108,9 +108,17 @@ def _site_context(job: Job) -> None:
 
 
 def _complete_address(job: Job, lat: float, lon: float, addr: dict, source: str) -> tuple[dict, str]:
-    """Fill what is missing from a reverse geocode at the same point."""
+    """Fill what is missing: street number from the county parcel, then city/ZIP from a reverse geocode."""
     if osm.address_complete(addr):
         return addr, source
+    if westkite.enabled() and not (addr.get("number") and addr.get("street")):
+        try:
+            parcel = westkite.parcel_at(lat, lon)
+        except net.FetchError:
+            parcel = None
+        if parcel and parcel["number"] and parcel["street"]:
+            addr = osm.merge_address(addr, parcel)
+            source = "county parcel (West Kite)"
     found = geocode.reverse(lat, lon)
     if not found:
         return addr, source
@@ -121,6 +129,64 @@ def _complete_address(job: Job, lat: float, lon: float, addr: dict, source: str)
     elif merged.get("number") and merged.get("street"):
         source = f"{found['source']} reverse geocode"
     return merged, source
+
+
+def _as_business(job: Job, place: dict, area: osm.Area) -> dict:
+    building = area.building_at(place["lat"], place["lon"], tolerance_m=3.0)
+    addr = place["address"]
+    return {
+        "id": place["id"], "name": place["name"], "category": place["category"], "brand": place["brand"],
+        "lat": place["lat"], "lon": place["lon"],
+        "distance_m": round(haversine_m(job.lat, job.lon, place["lat"], place["lon"]), 1),
+        "address": addr, "address_text": osm.format_address(addr), "address_complete": osm.address_complete(addr),
+        "address_source": "West Kite (Overture Maps)" if addr["number"] and addr["street"] else "",
+        "phone": place["phone"], "website": osm._clean_url(place["website"]), "email": place["email"],
+        "contact_source": "West Kite (Overture Maps)" if (place["phone"] or place["website"] or place["email"]) else "",
+        "opening_hours": place["opening_hours"], "building_id": building["id"] if building else "",
+        "osm_url": "", "source": "West Kite (Overture Maps)",
+    }
+
+
+def _merge_places(job: Job, businesses: list[dict], places: list[dict], area: osm.Area) -> tuple[int, int]:
+    """Fold West Kite business listings into the OSM ones. Returns (added, enriched)."""
+    added = enriched = 0
+    index = {_norm(b["name"]): b for b in businesses}
+    for place in places:
+        key = _norm(place["name"])
+        if not key:
+            continue
+        match = index.get(key)
+        if match is None:
+            for b in businesses:
+                other = _norm(b["name"])
+                if min(len(key), len(other)) >= 5 and (key in other or other in key) and haversine_m(
+                        b["lat"], b["lon"], place["lat"], place["lon"]) < 80:
+                    match = b
+                    break
+        if match is None:
+            biz = _as_business(job, place, area)
+            if biz["distance_m"] <= job.radius_m:
+                businesses.append(biz)
+                index[key] = biz
+                added += 1
+            continue
+        changed = False
+        for field in ("phone", "website", "email", "opening_hours"):
+            value = osm._clean_url(place[field]) if field == "website" else place[field]
+            if value and not match.get(field):
+                match[field] = value
+                changed = changed or field != "opening_hours"
+        if changed:
+            match["contact_source"] = " + ".join(x for x in (match.get("contact_source"), "West Kite (Overture Maps)") if x)
+        if not match["address_complete"] and osm.address_complete(place["address"]):
+            match["address"] = place["address"]
+            match["address_text"] = osm.format_address(place["address"])
+            match["address_complete"] = True
+            match["address_source"] = "West Kite (Overture Maps)"
+            changed = True
+        enriched += 1 if changed else 0
+    businesses.sort(key=lambda b: b["distance_m"])
+    return added, enriched
 
 
 def _strand_map(job: Job) -> None:
@@ -137,6 +203,16 @@ def _strand_map(job: Job) -> None:
         job.set(businesses=businesses, buildings=buildings, osm_cameras=cameras)
         job.log("map", f"{area.source}: {len(businesses)} businesses within {int(job.radius_m)} m, "
                        f"{len(buildings)} building footprints, {len(cameras)} cameras already mapped in OpenStreetMap")
+        if westkite.enabled():
+            try:
+                listed = westkite.places(job.lat, job.lon, job.radius_m)
+                with job.lock:
+                    added, enriched = _merge_places(job, businesses, listed, area)
+                    job.version += 1
+                job.log("map", f"West Kite business listings: {added} more businesses found, "
+                               f"{enriched} given contact details ({len(businesses)} in total)")
+            except net.FetchError as exc:
+                job.log("map", f"West Kite business listings unavailable: {exc}", "warn")
         job.stage("map", "done")
     except net.FetchError as exc:
         job.log("map", str(exc), "error")
@@ -277,17 +353,25 @@ def locate(det: dict, frame: dict, img_w: int, area: Optional[osm.Area]) -> dict
     return out
 
 
-def _premises_address(job: Job, loc: dict) -> tuple[dict, str]:
-    """Mailing address for the building a camera is on (cached per building)."""
+def _premises_address(job: Job, loc: dict) -> tuple[dict, str, Optional[dict]]:
+    """Mailing address for the building a camera is on, and its county parcel
+    record when West Kite is configured (cached per building)."""
     area = job.area
     b = loc["building"]
     key = b["id"] if b else "pt:%.5f,%.5f" % loc["point"]
     with job.lock:
         if key in job._addr_cache:
             c = job._addr_cache[key]
-            return dict(c["address"]), c["source"]
+            return dict(c["address"]), c["source"], c["parcel"]
     addr, source = dict(geocode.EMPTY), ""
     lat, lon = loc["point"]
+    parcel = None
+    if westkite.enabled():
+        try:
+            plat, plon = b["centroid"] if b else loc["point"]
+            parcel = westkite.parcel_record(plat, plon)
+        except net.FetchError:
+            parcel = None
     if b and area:
         addr = dict(b["address"])
         if addr["number"] and addr["street"]:
@@ -302,10 +386,13 @@ def _premises_address(job: Job, loc: dict) -> tuple[dict, str]:
                                if point_in_polygon(*area.frame.to_xy(p["lat"], p["lon"]), b["xy"])), None)
                 if inside:
                     addr, source = osm.merge_address(addr, inside["address"]), "OpenStreetMap address point in this building"
+    if parcel and parcel.get("number") and parcel.get("street") and not (addr["number"] and addr["street"]):
+        addr = osm.merge_address(addr, parcel)
+        source = "county parcel record (West Kite)"
     addr, source = _complete_address(job, lat, lon, addr, source)
     with job.lock:
-        job._addr_cache[key] = {"address": addr, "source": source}
-    return dict(addr), source
+        job._addr_cache[key] = {"address": addr, "source": source, "parcel": parcel}
+    return dict(addr), source, parcel
 
 
 def _process_frame(job: Job, frame: dict) -> list[dict]:
@@ -320,7 +407,7 @@ def _process_frame(job: Job, frame: dict) -> list[dict]:
     for det in confirmed:
         loc = locate(det, frame, img.size[0], job.area)
         public = det["mounted_on"] == "traffic_signal" or det["camera_type"] in ("traffic", "alpr")
-        address, source = (dict(geocode.EMPTY), "") if public else _premises_address(job, loc)
+        address, source, parcel = (dict(geocode.EMPTY), "", None) if public else _premises_address(job, loc)
         with job.lock:
             job._evidence_n += 1
             n = job._evidence_n
@@ -331,7 +418,7 @@ def _process_frame(job: Job, frame: dict) -> list[dict]:
                    f"({compass(loc['bearing'])}) from {frame['lat']:.5f}, {frame['lon']:.5f}")
         vision.render_evidence(img, det, caption, job.dir / filename)
         results.append({"det": det, "loc": loc, "address": address, "address_source": source, "public": public,
-                        "evidence": filename, "frame": frame})
+                        "evidence": filename, "frame": frame, "parcel": parcel})
     return results
 
 
@@ -362,8 +449,9 @@ def _integrate(job: Job, found: list[dict]) -> None:
             entry = next((p for p in premises if p["key"] == key), None)
             if entry is None:
                 tenants = [x for x in (area.businesses if area else []) if b and x.get("building_id") == b["id"]]
-                kind = "commercial" if tenants else (
-                    "residential" if b and b.get("kind") in RESIDENTIAL else "unclassified")
+                parcel = item.get("parcel") or {}
+                kind = (parcel.get("use") or "").lower() or ("commercial" if tenants else (
+                    "residential" if b and b.get("kind") in RESIDENTIAL else "unclassified"))
                 centre = b["centroid"] if b else list(loc["point"])
                 entry = {
                     "id": f"P{len(premises) + 1}", "key": key, "building_id": b["id"] if b else "",
@@ -375,6 +463,9 @@ def _integrate(job: Job, found: list[dict]) -> None:
                     "address_source": item["address_source"],
                     "tenants": [{"name": x["name"], "phone": x["phone"], "website": x["website"], "email": x["email"]}
                                 for x in tenants],
+                    "parcel": {k: parcel.get(k) for k in ("owner_name", "owner_type", "owner_mailing_address",
+                                                             "absentee_owner", "use", "subtype", "year_built", "apn",
+                                                             "county", "url", "exact")} if parcel.get("owner_name") or parcel.get("apn") else None,
                     "cameras": [], "confidence": 0.0, "review": "unreviewed", "flags": [],
                 }
                 premises.append(entry)
@@ -388,6 +479,9 @@ def _integrate(job: Job, found: list[dict]) -> None:
                 flags.add("Address incomplete: needs a manual check before mailing")
             elif "reverse geocode" in entry["address_source"]:
                 flags.add("House number comes from reverse geocoding: verify before mailing")
+            year = (frame.get("captured") or "")[:4]
+            if year.isdigit() and int(year) <= time.gmtime().tm_year - 3:
+                flags.add(f"Photo is from {year}: confirm the camera is still there")
             if det["mounted_on"] == "pole":
                 flags.add("Pole-mounted camera: owner may not be this building")
             entry["flags"] = sorted(flags)
@@ -406,7 +500,7 @@ def _strand_vision(job: Job) -> None:
     job.log("imagery", note, "info" if frames else "warn")
     if not frames:
         job.note(note)
-        job.stage("imagery", "skipped" if not config.MAPILLARY_TOKEN else "done")
+        job.stage("imagery", "done" if config.MAPILLARY_TOKEN else "skipped")
         job.stage("vision", "skipped")
         return
     public_frames = [{"id": f["id"], "lat": f["lat"], "lon": f["lon"], "heading": round(f["heading"], 1),
@@ -418,7 +512,7 @@ def _strand_vision(job: Job) -> None:
         job.version += 1
     job.stage("imagery", "done")
 
-    if not config.ANTHROPIC_API_KEY:
+    if not config.vision_backend():
         msg = "Street-level photos were found but camera detection is off (set ANTHROPIC_API_KEY)."
         job.log("vision", msg, "warn")
         job.note(msg)
@@ -427,7 +521,7 @@ def _strand_vision(job: Job) -> None:
 
     job.stage("vision", "running")
     job.area_ready.wait(timeout=90)
-    job.log("vision", f"Scanning {len(frames)} street-level views for cameras with {config.VISION_MODEL}")
+    job.log("vision", f"Scanning {len(frames)} street-level views for cameras with {config.providers()['vision_model']}")
     confirmed = 0
     failures = 0
     fatal = ""

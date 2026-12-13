@@ -388,6 +388,7 @@ class Area:
             "opening_hours": tags.get("opening_hours", ""),
             "building_id": building["id"] if building else "",
             "osm_url": f"https://www.openstreetmap.org/{el['type']}/{el['id']}",
+            "source": "OpenStreetMap",
             "_richness": len(tags),
         }
 

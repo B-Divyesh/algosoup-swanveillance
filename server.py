@@ -143,6 +143,7 @@ def main() -> None:
     print(f"Swanveillance  http://localhost:{config.PORT}")
     print(f"  camera detection (Claude vision): {'on, ' + p['vision_model'] if p['vision'] else 'OFF  set ANTHROPIC_API_KEY'}")
     print(f"  street-level imagery (Mapillary): {'on' if p['mapillary'] else 'OFF  set MAPILLARY_TOKEN'}")
+    print(f"  parcels + businesses (West Kite): {'on' if p['westkite'] else 'off  set WESTKITE_API_KEY'}")
     print(f"  Google geocoding (optional):      {'on' if p['google'] else 'off'}")
     print(f"  public traffic cameras:           on ({', '.join(dot.COVERED_STATES)})")
     if "--no-prewarm" not in sys.argv:

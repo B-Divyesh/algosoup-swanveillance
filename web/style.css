@@ -155,6 +155,45 @@ select.field { padding: 7px 8px; appearance: none; background-image: linear-grad
 .mapwrap.picking #map { cursor: crosshair; }
 .mapwrap.picking .maplibregl-canvas { cursor: crosshair !important; }
 
+/* dive: fly down a camera's line of sight */
+.warp { position: absolute; inset: -35%; z-index: 3; pointer-events: none; opacity: 0;
+  background: repeating-conic-gradient(from 0deg, rgba(53,225,208,0) 0deg 4.2deg, rgba(53,225,208,.2) 4.2deg 5deg);
+  -webkit-mask-image: radial-gradient(circle, transparent 0 14%, #000 58%); mask-image: radial-gradient(circle, transparent 0 14%, #000 58%); }
+.mapwrap.diving .warp { animation: warp 2s cubic-bezier(.5,0,.2,1) forwards; }
+@keyframes warp { 0% { opacity: 0; transform: scale(.6) rotate(0deg); } 18% { opacity: 1; } 82% { opacity: .9; } 100% { opacity: 0; transform: scale(2.6) rotate(55deg); } }
+.flash { position: absolute; inset: 0; z-index: 4; background: #fff; opacity: 0; pointer-events: none; }
+.mapwrap.diving .flash { animation: flash 2s linear forwards; }
+@keyframes flash { 0%, 91% { opacity: 0; } 95% { opacity: .22; } 100% { opacity: 0; } }
+.reticle { position: absolute; left: 50%; top: 50%; width: 132px; height: 132px; margin: -66px; z-index: 4; pointer-events: none; opacity: 0; background:
+  linear-gradient(var(--amber), var(--amber)) 0 0 / 26px 2px no-repeat, linear-gradient(var(--amber), var(--amber)) 0 0 / 2px 26px no-repeat,
+  linear-gradient(var(--amber), var(--amber)) 100% 0 / 26px 2px no-repeat, linear-gradient(var(--amber), var(--amber)) 100% 0 / 2px 26px no-repeat,
+  linear-gradient(var(--amber), var(--amber)) 0 100% / 26px 2px no-repeat, linear-gradient(var(--amber), var(--amber)) 0 100% / 2px 26px no-repeat,
+  linear-gradient(var(--amber), var(--amber)) 100% 100% / 26px 2px no-repeat, linear-gradient(var(--amber), var(--amber)) 100% 100% / 2px 26px no-repeat,
+  linear-gradient(var(--amber), var(--amber)) 50% 50% / 14px 1px no-repeat, linear-gradient(var(--amber), var(--amber)) 50% 50% / 1px 14px no-repeat;
+  filter: drop-shadow(0 0 6px rgba(245,166,35,.9)); }
+.reticle span { position: absolute; top: 100%; left: 50%; transform: translateX(-50%); margin-top: 12px; font-family: var(--mono); font-size: 10px; letter-spacing: .32em; color: var(--amber); white-space: nowrap; text-shadow: 0 0 6px #000; }
+.mapwrap.diving .reticle { animation: reticle 2s cubic-bezier(.5,0,.2,1) forwards; }
+@keyframes reticle { 0% { opacity: 0; transform: scale(5.5) rotate(-35deg); } 22% { opacity: 1; } 78% { opacity: 1; transform: scale(1) rotate(0deg); } 88% { opacity: 1; transform: scale(.82); } 100% { opacity: 0; transform: scale(1.1); } }
+
+/* viewfinder: what the camera saw */
+.finder { position: absolute; right: 62px; bottom: 34px; width: min(420px, 48%); z-index: 5; background: rgba(4,6,10,.94); border: 1px solid var(--amber); box-shadow: 0 0 0 1px rgba(245,166,35,.15), 0 18px 60px rgba(0,0,0,.75), 0 0 46px rgba(245,166,35,.16); animation: finderin .5s cubic-bezier(.2,.9,.2,1); }
+.finder[hidden] { display: none; }
+.finder.violet { border-color: var(--violet); box-shadow: 0 0 0 1px rgba(165,148,255,.15), 0 18px 60px rgba(0,0,0,.75), 0 0 46px rgba(165,148,255,.18); }
+@keyframes finderin { 0% { clip-path: inset(49% 0 49% 0); filter: brightness(2.4); } 55% { clip-path: inset(0 0 0 0); filter: brightness(1.7) contrast(1.3); } 100% { clip-path: inset(0 0 0 0); filter: none; } }
+.finder .bar { display: flex; align-items: center; gap: 8px; padding: 7px 9px; font-family: var(--mono); font-size: 9.5px; letter-spacing: .18em; color: var(--amber); border-bottom: 1px solid rgba(245,166,35,.3); white-space: nowrap; overflow: hidden; }
+.finder.violet .bar { color: var(--violet); border-color: rgba(165,148,255,.3); }
+.finder .bar span { overflow: hidden; text-overflow: ellipsis; }
+.finder .rec { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--red); box-shadow: 0 0 8px var(--red); animation: blink 1s steps(2) infinite; }
+.finder .x { margin-left: auto; flex: none; cursor: pointer; background: none; border: 0; color: var(--dim); font-family: var(--mono); font-size: 12px; padding: 0 2px; }
+.finder .x:hover { color: var(--text); }
+.finder .view { position: relative; background: #000; overflow: hidden; cursor: zoom-in; min-height: 150px; max-height: 300px; }
+.finder .view img { width: 100%; max-height: 300px; object-fit: contain; display: block; }
+.finder .view::after { content: ""; position: absolute; inset: 0; pointer-events: none; background: repeating-linear-gradient(180deg, rgba(0,0,0,.2) 0 1px, transparent 1px 3px); }
+.finder .view::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 22%; z-index: 1; pointer-events: none; background: linear-gradient(180deg, transparent, rgba(255,255,255,.1)); transform: translateY(-110%); animation: evscan 2.6s linear infinite; }
+.finder .cap { display: flex; justify-content: space-between; gap: 10px; padding: 6px 9px; font-family: var(--mono); font-size: 10px; color: var(--dim); }
+.finder .cap span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.finder .cap span:last-child { flex: none; }
+
 /* markers. MapLibre positions the outer .mk with its own transform, so every shape and
    animation lives on the inner .g element. */
 .mk { cursor: pointer; position: relative; display: grid; place-items: center; }

@@ -8,3 +8,8 @@
 __pycache__/
 *.pyc
 data/
+
+# user-supplied secrets file
+/env
+env.*
+*.key
