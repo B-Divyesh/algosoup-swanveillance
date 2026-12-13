@@ -1,0 +1,881 @@
+/* Swanveillance console. Plain JS, no build step.
+   All text that comes from map data or the model is escaped before it touches the DOM. */
+(() => {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const safeUrl = (u) => {
+    try {
+      const x = new URL(u, location.origin);
+      return x.protocol === 'http:' || x.protocol === 'https:' ? x.href : '';
+    } catch (e) { return ''; }
+  };
+  const fmtM = (m) => (m == null ? '' : `${Math.round(m)} m`);
+  const pct = (c) => `${Math.round((c || 0) * 100)}%`;
+  const params = new URLSearchParams(location.search);
+
+  // Never fail silently: a script error is shown on screen.
+  window.addEventListener('error', (e) => {
+    const box = document.getElementById('boot-lines');
+    const boot = document.getElementById('boot');
+    if (!box || !boot) return;
+    const l = document.createElement('div');
+    l.className = 'l'; l.style.opacity = 1; l.style.color = '#ff4d5e'; l.style.display = 'block';
+    l.textContent = `ERROR: ${e.message || 'script error'}${e.filename ? ` (${e.filename.split('/').pop()}:${e.lineno})` : ''}`;
+    box.appendChild(l);
+    boot.classList.remove('gone');
+  });
+  if (params.get('hold')) {
+    // Dev aid for headless screenshots: a parser-blocking script delays the load event.
+    document.write(`<script src="/api/hold?s=${encodeURIComponent(params.get('hold'))}"><\/script>`);
+  }
+
+  // The five official test sites from the Swans brief come first, then extra demo sites.
+  const SITES = [
+    ['#1 Austin TX · South Congress Ave (commercial)', 30.2496, -97.7494],
+    ['#2 Phoenix AZ · Camelback Rd & 16th St (commercial)', 33.5093, -112.0475],
+    ['#3 Atlanta GA · Peachtree St, Midtown (commercial)', 33.7815, -84.3836],
+    ['#4 Houston TX · W 14th St, Heights (residential)', 29.7966, -95.3985],
+    ['#5 Columbus OH · Arden Rd, Clintonville (residential)', 40.0384, -83.0153],
+    ['Las Vegas NV · Las Vegas Blvd & Flamingo Rd', 36.1147, -115.1728],
+    ['Miami FL · Biscayne Blvd & NE 36th St', 25.8100, -80.1895],
+    ['Los Angeles CA · Sunset Blvd & Vine St', 34.0981, -118.3267],
+    ['Philadelphia PA · Broad St & Girard Ave', 39.9712, -75.1599],
+  ];
+
+  const STAGES = [
+    ['map', 'MAP DATA'], ['addresses', 'MAILING ADDRESSES'], ['public', 'PUBLIC TRAFFIC CAMERAS'],
+    ['imagery', 'STREET-LEVEL PHOTOS'], ['vision', 'CAMERA DETECTION'],
+  ];
+
+  const state = {
+    id: null, version: 0, data: null, status: 'idle', tab: 'businesses', sel: null, config: {},
+    feedCount: 0, orbit: true, three: true, sat: false, picking: false, userMoved: false, evIndex: 0,
+    pollTimer: null, mapReady: false, counters: {},
+  };
+
+  // ------------------------------------------------------------------ geodesy
+  const R = 6371008.8;
+  const rad = (d) => (d * Math.PI) / 180;
+  const deg = (r) => (r * 180) / Math.PI;
+  function dest(lat, lon, brg, d) {
+    const p1 = rad(lat), l1 = rad(lon), b = rad(brg), a = d / R;
+    const p2 = Math.asin(Math.sin(p1) * Math.cos(a) + Math.cos(p1) * Math.sin(a) * Math.cos(b));
+    const l2 = l1 + Math.atan2(Math.sin(b) * Math.sin(a) * Math.cos(p1), Math.cos(a) - Math.sin(p1) * Math.sin(p2));
+    return [deg(l2), deg(p2)];
+  }
+  function distBrg(lat1, lon1, lat2, lon2) {
+    const p1 = rad(lat1), p2 = rad(lat2), dl = rad(lon2 - lon1);
+    const a = Math.sin((p2 - p1) / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
+    const d = 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
+    const y = Math.sin(dl) * Math.cos(p2), x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
+    return [d, (deg(Math.atan2(y, x)) + 360) % 360];
+  }
+  const circle = (lat, lon, r, n = 96) => Array.from({ length: n + 1 }, (_, i) => dest(lat, lon, (i * 360) / n, r));
+  function sector(lat, lon, r, from, to, steps = 6) {
+    const pts = [[lon, lat]];
+    for (let i = 0; i <= steps; i++) pts.push(dest(lat, lon, from + ((to - from) * i) / steps, r));
+    pts.push([lon, lat]);
+    return pts;
+  }
+  const fc = (features) => ({ type: 'FeatureCollection', features });
+  const feat = (type, coordinates, properties = {}) => ({ type: 'Feature', properties, geometry: { type, coordinates } });
+  const EMPTY = fc([]);
+
+  // ------------------------------------------------------------------ map
+  const map = new maplibregl.Map({
+    container: 'map',
+    style: {
+      version: 8,
+      sources: {
+        dark: {
+          type: 'raster', tileSize: 256, maxzoom: 20,
+          tiles: ['a', 'b', 'c', 'd'].map((s) => `https://${s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png`),
+          attribution: '© OpenStreetMap contributors © CARTO',
+        },
+        sat: {
+          type: 'raster', tileSize: 256, maxzoom: 19,
+          tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'],
+          attribution: 'Imagery © Esri and its data providers',
+        },
+      },
+      layers: [
+        { id: 'bg', type: 'background', paint: { 'background-color': '#04060a' } },
+        { id: 'dark', type: 'raster', source: 'dark', paint: { 'raster-opacity': 0.92, 'raster-contrast': 0.1 } },
+        { id: 'sat', type: 'raster', source: 'sat', layout: { visibility: 'none' }, paint: { 'raster-saturation': -0.45, 'raster-brightness-max': 0.72 } },
+      ],
+    },
+    center: [-98.5, 39.3], zoom: 3.5, pitch: 0, maxPitch: 70, attributionControl: { compact: true },
+    preserveDrawingBuffer: params.has('hold'), // only needed so headless screenshots capture the canvas
+  });
+  map.addControl(new maplibregl.NavigationControl({ showCompass: true, visualizePitch: true }), 'bottom-right');
+
+  map.on('load', () => {
+    for (const id of ['ring', 'beam', 'pulse', 'buildings', 'cone', 'rays', 'frames', 'tracers']) {
+      map.addSource(id, { type: 'geojson', data: EMPTY });
+    }
+    map.addLayer({ id: 'beam', type: 'fill', source: 'beam', paint: { 'fill-color': '#35e1d0', 'fill-opacity': ['get', 'o'] } });
+    map.addLayer({ id: 'ring-fill', type: 'fill', source: 'ring', paint: { 'fill-color': '#35e1d0', 'fill-opacity': 0.035 } });
+    map.addLayer({ id: 'ring', type: 'line', source: 'ring', paint: { 'line-color': '#35e1d0', 'line-width': 1.4, 'line-opacity': 0.8, 'line-dasharray': [3, 2] } });
+    map.addLayer({ id: 'pulse', type: 'line', source: 'pulse', paint: { 'line-color': '#ff4d5e', 'line-width': 1.6, 'line-opacity': ['get', 'o'] } });
+    map.addLayer({
+      id: 'bld-3d', type: 'fill-extrusion', source: 'buildings',
+      paint: {
+        'fill-extrusion-color': ['match', ['get', 'role'], 'premises', '#f5a623', 'selected', '#ffd27a', 'tenant', '#15414a', '#18212f'],
+        'fill-extrusion-height': ['get', 'h'], 'fill-extrusion-base': 0, 'fill-extrusion-opacity': 0.8,
+      },
+    });
+    map.addLayer({
+      id: 'bld-line', type: 'line', source: 'buildings',
+      paint: { 'line-color': ['match', ['get', 'role'], 'premises', '#f5a623', 'selected', '#ffd27a', 'tenant', '#35e1d0', '#2b3a52'], 'line-width': ['match', ['get', 'role'], 'premises', 1.6, 'selected', 2.2, 0.7], 'line-opacity': 0.9 },
+    });
+    map.addLayer({ id: 'cone', type: 'fill', source: 'cone', paint: { 'fill-color': '#f5a623', 'fill-opacity': 0.12 } });
+    map.addLayer({ id: 'rays', type: 'line', source: 'rays', paint: { 'line-color': '#f5a623', 'line-width': ['case', ['get', 'sel'], 2, 1], 'line-opacity': ['case', ['get', 'sel'], 0.95, 0.4], 'line-dasharray': [2, 2] } });
+    map.addLayer({ id: 'frames', type: 'circle', source: 'frames', paint: { 'circle-radius': 2.6, 'circle-color': '#7f8ea6', 'circle-opacity': 0.75, 'circle-stroke-color': '#04060a', 'circle-stroke-width': 1 } });
+    map.addLayer({ id: 'tracers', type: 'circle', source: 'tracers', paint: { 'circle-radius': 3.6, 'circle-color': '#ffd27a', 'circle-blur': 0.35, 'circle-opacity': ['get', 'o'] } });
+    state.mapReady = true;
+    renderMap();
+    requestAnimationFrame(tick);
+  });
+
+  if (params.has('hold')) { // dev aid: report what the GL canvas is doing
+    setTimeout(() => {
+      const c = map.getCanvas();
+      let px = 'n/a';
+      try { const gl = c.getContext('webgl2') || c.getContext('webgl'); const b = new Uint8Array(4); gl.readPixels(c.width >> 1, c.height >> 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, b); px = Array.from(b).join(','); } catch (e) { px = `err ${e.message}`; }
+      $('hud-readout').textContent = `DEV ready:${state.mapReady} tiles:${map.areTilesLoaded()} zoom:${map.getZoom().toFixed(1)} px:${px}`;
+      // Headless Firefox leaves WebGL out of its screenshot, so mirror the canvas into an <img>.
+      const mirror = () => { try { let im = document.getElementById('gl-mirror'); if (!im) { im = document.createElement('img'); im.id = 'gl-mirror'; im.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none'; c.parentNode.insertBefore(im, c.nextSibling); } map.triggerRepaint(); map.once('render', () => { im.src = c.toDataURL('image/jpeg', 0.9); }); } catch (e) { /* dev only */ } };
+      mirror(); setInterval(mirror, 700);
+    }, Number(params.get('mirror') || 5000));
+  }
+  const stopOrbit = (e) => { if (e && e.originalEvent) state.userMoved = true; };
+  ['dragstart', 'rotatestart', 'pitchstart', 'zoomstart'].forEach((ev) => map.on(ev, stopOrbit));
+  map.on('mousemove', (e) => {
+    const { lat, lng } = e.lngLat;
+    let txt = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+    const site = state.data && state.data.site;
+    if (site) {
+      const [d, b] = distBrg(site.lat, site.lon, lat, lng);
+      txt += `   R ${String(Math.round(d)).padStart(3, '0')} m   BRG ${String(Math.round(b)).padStart(3, '0')}°`;
+    }
+    $('hud-readout').textContent = txt;
+  });
+  map.on('click', (e) => {
+    if (!state.picking) return;
+    setPicking(false);
+    $('coord').value = `${e.lngLat.lat.toFixed(6)}, ${e.lngLat.lng.toFixed(6)}`;
+    $('coord').classList.remove('bad');
+    placeCrash(e.lngLat.lat, e.lngLat.lng);
+  });
+
+  // DOM markers, keyed so re-renders only add and remove what changed.
+  const markers = new Map();
+  let crashMarker = null;
+  function placeCrash(lat, lon) {
+    if (!crashMarker) {
+      const el = document.createElement('div');
+      el.className = 'mk mk-crash';
+      el.innerHTML = '<b></b><i></i>';
+      crashMarker = new maplibregl.Marker({ element: el }).setLngLat([lon, lat]).addTo(map);
+    } else crashMarker.setLngLat([lon, lat]);
+  }
+  function syncMarkers(items) {
+    const seen = new Set();
+    let fresh = 0;
+    for (const it of items) {
+      seen.add(it.key);
+      let m = markers.get(it.key);
+      if (!m) {
+        const el = document.createElement('div');
+        const g = document.createElement('span');
+        g.className = 'g';
+        if (it.text) g.textContent = it.text;
+        el.appendChild(g);
+        el.style.animationDelay = `${Math.min(fresh++, 30) * 35}ms`;
+        el.addEventListener('click', (ev) => { ev.stopPropagation(); select(it.type, it.id, false); });
+        const marker = new maplibregl.Marker({ element: el, anchor: it.anchor || 'center' }).setLngLat([it.lon, it.lat]).addTo(map);
+        m = { marker, el };
+        markers.set(it.key, m);
+      }
+      const cls = `mk ${it.cls}${state.sel && state.sel.type === it.type && state.sel.id === it.id ? ' sel' : ''}`;
+      if (m.el.className !== cls) m.el.className = cls;
+      if (m.el.title !== it.title) m.el.title = it.title;
+    }
+    for (const [k, m] of markers) if (!seen.has(k)) { m.marker.remove(); markers.delete(k); }
+  }
+
+  function selectedPremises() {
+    if (!state.data || !state.sel || state.sel.type !== 'premises') return null;
+    return state.data.premises.find((p) => p.id === state.sel.id) || null;
+  }
+
+  function renderMap() {
+    if (!state.mapReady) return;
+    const d = state.data;
+    if (!d) return;
+    const { lat, lon, radius_m: r } = d.site;
+    placeCrash(lat, lon);
+    map.getSource('ring').setData(fc([feat('Polygon', [circle(lat, lon, r)])]));
+
+    const premisesBuildings = new Map(d.premises.filter((p) => p.building_id && p.review !== 'rejected').map((p) => [p.building_id, p.id]));
+    const tenantBuildings = new Set(d.businesses.map((b) => b.building_id).filter(Boolean));
+    const selP = selectedPremises();
+    map.getSource('buildings').setData(fc(d.buildings.map((b) => {
+      let role = 'plain';
+      if (selP && selP.building_id === b.id) role = 'selected';
+      else if (premisesBuildings.has(b.id)) role = 'premises';
+      else if (tenantBuildings.has(b.id)) role = 'tenant';
+      return feat('Polygon', [b.ring.map(([la, lo]) => [lo, la])], { role, h: state.three ? b.height_m || 7 : 0, id: b.id });
+    })));
+
+    map.getSource('frames').setData(fc(d.frames.map((f) => feat('Point', [f.lon, f.lat], { id: f.id }))));
+
+    const rays = [];
+    for (const p of d.premises) {
+      if (p.review === 'rejected') continue;
+      for (const c of p.cameras) {
+        if (c.frame && c.frame.lat != null) rays.push(feat('LineString', [[c.frame.lon, c.frame.lat], [c.lon, c.lat]], { sel: !!(selP && selP.id === p.id) }));
+      }
+    }
+    map.getSource('rays').setData(fc(rays));
+
+    const cones = [];
+    if (selP) {
+      const cam = selP.cameras[Math.min(state.evIndex, selP.cameras.length - 1)];
+      const fr = cam && d.frames.find((f) => f.id === cam.frame.id);
+      if (fr) cones.push(feat('Polygon', [sector(fr.lat, fr.lon, 70, fr.heading - fr.fov / 2, fr.heading + fr.fov / 2, 12)]));
+    }
+    map.getSource('cone').setData(fc(cones));
+
+    const items = [];
+    d.businesses.forEach((b) => items.push({ key: `b:${b.id}`, type: 'business', id: b.id, lat: b.lat, lon: b.lon, cls: `mk-biz${b.address_complete ? '' : ' dimmed'}`, title: `${b.name} · ${fmtM(b.distance_m)}` }));
+    d.osm_cameras.forEach((c) => items.push({ key: `l:${c.id}`, type: 'lead', id: c.id, lat: c.lat, lon: c.lon, cls: 'mk-lead', title: `Mapped ${c.kind} · ${fmtM(c.distance_m)}` }));
+    d.public_cameras.forEach((c) => items.push({ key: `u:${c.id}`, type: 'public', id: c.id, lat: c.lat, lon: c.lon, cls: 'mk-pub', anchor: 'bottom', title: `${c.agency} · ${c.name} · ${fmtM(c.distance_m)}` }));
+    d.premises.forEach((p) => items.push({ key: `p:${p.id}`, type: 'premises', id: p.id, lat: p.cameras[0].lat, lon: p.cameras[0].lon, cls: `mk-prem ${p.review}`, text: p.id.replace('P', ''), title: `${p.address_text || 'Address unresolved'} · ${p.cameras.length} camera view(s)` }));
+    syncMarkers(items);
+  }
+
+  // Per-frame effects: radar beam, crash pulse, sight-line tracers, slow orbit.
+  let lastTs = 0;
+  let beamCleared = true;
+  function tick(ts) {
+    const dt = Math.min(100, ts - lastTs);
+    lastTs = ts;
+    const d = state.data;
+    const live = state.status === 'running';
+    if (d && state.mapReady) {
+      const { lat, lon, radius_m: r } = d.site;
+      if (live) {
+        const a = (ts / 1000 * 115) % 360, n = 12, step = 5;
+        const feats = [];
+        for (let i = 0; i < n; i++) feats.push(feat('Polygon', [sector(lat, lon, r, a - (i + 1) * step, a - i * step, 3)], { o: 0.36 * (1 - i / n) ** 1.6 }));
+        map.getSource('beam').setData(fc(feats));
+        beamCleared = false;
+        if (state.orbit && !state.userMoved && !map.isEasing()) map.setBearing(map.getBearing() + dt * 0.0045);
+      } else if (!beamCleared) {
+        map.getSource('beam').setData(EMPTY);
+        beamCleared = true;
+      }
+      const ph = (ts / 2200) % 1;
+      map.getSource('pulse').setData(fc([feat('LineString', circle(lat, lon, Math.max(2, r * ph), 64), { o: 0.7 * (1 - ph) })]));
+
+      const selP = selectedPremises();
+      if (selP) {
+        const dots = [];
+        selP.cameras.forEach((c, k) => {
+          if (!c.frame || c.frame.lat == null) return;
+          for (let j = 0; j < 3; j++) {
+            const t = (ts / 1100 + k * 0.37 + j / 3) % 1;
+            dots.push(feat('Point', [c.frame.lon + (c.lon - c.frame.lon) * t, c.frame.lat + (c.lat - c.frame.lat) * t], { o: 0.25 + 0.75 * t }));
+          }
+        });
+        map.getSource('tracers').setData(fc(dots));
+      } else if (map.getSource('tracers')._data !== EMPTY) {
+        map.getSource('tracers').setData(EMPTY);
+      }
+    }
+    requestAnimationFrame(tick);
+  }
+
+  // ------------------------------------------------------------------ chrome
+  function tween(id, to, decimals = 0) {
+    const el = $(id);
+    const from = state.counters[id] ?? 0;
+    if (from === to) { el.textContent = to.toFixed(decimals); return; }
+    state.counters[id] = to;
+    const t0 = performance.now(), dur = 450;
+    const step = (t) => {
+      const k = Math.min(1, (t - t0) / dur);
+      el.textContent = (from + (to - from) * (1 - (1 - k) ** 3)).toFixed(decimals);
+      if (k < 1 && state.counters[id] === to) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+
+  function renderTop() {
+    const d = state.data;
+    if (!d) return;
+    const s = d.site;
+    $('case-label').textContent = s.label ? `Crash site near ${s.label}` : 'Crash site';
+    $('case-coord').textContent = `${s.lat.toFixed(6)}, ${s.lon.toFixed(6)}   ·   ${Math.round(s.radius_m)} m radius`;
+    const live = d.premises.filter((p) => p.review !== 'rejected').length;
+    tween('n-biz', d.businesses.length);
+    tween('n-prem', live);
+    tween('n-pub', d.public_cameras.length);
+    $('n-clock').textContent = (d.elapsed_s || 0).toFixed(1);
+    $('t-biz').textContent = d.businesses.length;
+    $('t-prem').textContent = d.premises.length;
+    $('t-pub').textContent = d.public_cameras.length + d.street_cameras.length;
+    $('t-leads').textContent = d.osm_cameras.length;
+    $('btn-pack').disabled = false;
+    $('btn-csv').disabled = false;
+
+    const hud = $('hud-status');
+    const running = state.status === 'running';
+    hud.className = `hud status ${running ? 'live' : 'done'}`;
+    const pr = d.progress || {};
+    $('hud-text').textContent = running
+      ? (d.stages.vision === 'running' ? `SWEEP IN PROGRESS · SCANNING VIEW ${pr.frames_done}/${pr.frames_total}` : 'SWEEP IN PROGRESS · ACQUIRING')
+      : `SWEEP COMPLETE · T+${(d.elapsed_s || 0).toFixed(1)}s`;
+    $('mapwrap').classList.toggle('live', running);
+    const run = $('btn-run');
+    run.classList.toggle('running', running);
+    run.textContent = running ? 'SWEEPING…' : 'RUN SWEEP';
+    run.disabled = running;
+  }
+
+  function renderStages() {
+    const d = state.data;
+    const stages = d ? d.stages : {};
+    const pr = (d && d.progress) || {};
+    $('stages').innerHTML = STAGES.map(([key, label]) => {
+      const s = stages[key] || 'pending';
+      let bar = '<i class="indet"></i>';
+      let text = s.toUpperCase();
+      if (key === 'vision' && s === 'running' && pr.frames_total) {
+        bar = `<i style="width:${Math.round((pr.frames_done / pr.frames_total) * 100)}%"></i>`;
+        text = `${pr.frames_done}/${pr.frames_total}`;
+      }
+      if (s === 'skipped') text = 'OFF';
+      return `<div class="stage" data-s="${esc(s)}"><span class="name">${label}</span><span class="state">${esc(text)}</span><div class="bar">${bar}</div></div>`;
+    }).join('');
+  }
+
+  function renderKeys() {
+    const c = state.config;
+    const chip = (on, label) => `<span class="chip ${on ? 'on' : 'off'}">${label} ${on ? 'ON' : 'OFF'}</span>`;
+    $('keys').innerHTML = chip(true, 'MAP') + chip(true, 'DOT CAMS') + chip(c.mapillary, 'IMAGERY') + chip(c.vision, 'VISION');
+  }
+
+  function renderFeed(events) {
+    const feed = $('feed');
+    if (state.feedCount === 0 && events.length) feed.innerHTML = '';
+    feed.querySelectorAll('.live').forEach((n) => n.classList.remove('live'));
+    for (let i = state.feedCount; i < events.length; i++) {
+      const e = events[i];
+      const ln = document.createElement('div');
+      ln.className = `ln ${e.level}`;
+      const t = document.createElement('span'); t.className = 't'; t.textContent = `T+${Number(e.t).toFixed(1).padStart(5, '0')}`;
+      const s = document.createElement('span'); s.className = 's'; s.textContent = e.stage.toUpperCase();
+      const m = document.createElement('span');
+      ln.append(t, s, m);
+      feed.appendChild(ln);
+      if (i === events.length - 1 && state.status === 'running') {
+        ln.classList.add('live');
+        const msg = e.message; let k = 0;
+        const stepSize = Math.max(1, Math.ceil(msg.length / 40));
+        const type = () => { k = Math.min(msg.length, k + stepSize); m.textContent = msg.slice(0, k); if (k < msg.length) setTimeout(type, 12); };
+        type();
+      } else m.textContent = e.message;
+    }
+    state.feedCount = events.length;
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  // ------------------------------------------------------------------ tables
+  const link = (url, text) => { const u = safeUrl(url); return u ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : ''; };
+  const isSel = (type, id) => state.sel && state.sel.type === type && state.sel.id === id;
+  const hostOf = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch (e) { return u; } };
+
+  function renderTable() {
+    const d = state.data;
+    const wrap = $('tablewrap');
+    if (!d) { wrap.innerHTML = '<div class="empty">Enter a crash coordinate, or press <b>RANDOM SITE</b>, then <b>RUN SWEEP</b>. Results fill in here as they arrive.</div>'; return; }
+    let html = '';
+    if (state.tab === 'businesses') {
+      if (!d.businesses.length) html = `<div class="empty">${d.stages.map === 'running' ? 'Loading map data…' : d.stages.map === 'error' ? 'Map data could not be loaded. See the live feed.' : `No named businesses are mapped within ${Math.round(d.site.radius_m)} m of this point.`}</div>`;
+      else html = `<table><thead><tr><th>#</th><th>BUSINESS</th><th class="num">DIST</th><th>MAILING ADDRESS</th><th>PHONE</th><th>WEBSITE / EMAIL</th></tr></thead><tbody>${d.businesses.map((b, i) => `
+        <tr data-type="business" data-id="${esc(b.id)}" class="${isSel('business', b.id) ? 'sel' : ''}" style="animation-delay:${Math.min(i, 20) * 18}ms">
+          <td class="num">${i + 1}</td>
+          <td><b>${esc(b.name)}</b><span class="sub">${esc(b.category)}</span></td>
+          <td class="num">${fmtM(b.distance_m)}</td>
+          <td class="addr">${b.address_text ? esc(b.address_text) : '<span class="warn">not resolved</span>'}${b.address_complete ? '' : '<span class="sub warn">incomplete: check before mailing</span>'}</td>
+          <td class="mono">${esc(b.phone) || '<span class="sub">—</span>'}</td>
+          <td>${link(b.website, hostOf(b.website)) || ''}${b.email ? `<span class="sub">${esc(b.email)}</span>` : ''}${!b.website && !b.email ? '<span class="sub">—</span>' : ''}</td>
+        </tr>`).join('')}</tbody></table>`;
+    } else if (state.tab === 'premises') {
+      if (!d.premises.length) html = `<div class="empty">${premisesEmpty(d)}</div>`;
+      else html = `<table><thead><tr><th>ID</th><th>EVIDENCE</th><th>MAILING ADDRESS</th><th>CAMERA</th><th>CONFIDENCE</th><th class="num">DIST</th><th>REVIEW</th></tr></thead><tbody>${d.premises.map((p, i) => `
+        <tr data-type="premises" data-id="${esc(p.id)}" class="${isSel('premises', p.id) ? 'sel' : ''} ${esc(p.review)}" style="animation-delay:${Math.min(i, 20) * 18}ms">
+          <td class="mono">${esc(p.id)}</td>
+          <td><img class="thumb" loading="lazy" src="${esc(safeUrl(p.cameras[0].evidence_url))}" alt="Evidence photo"></td>
+          <td class="addr">${p.address_text ? `<b>${esc(p.address_text)}</b>` : '<span class="warn">address unresolved</span>'}<span class="sub">${esc(p.name || p.kind)}${p.flags.length ? ` · <span class="warn">${p.flags.length} check${p.flags.length > 1 ? 's' : ''}</span>` : ''}</span></td>
+          <td>${esc(p.cameras[0].camera_type.replace(/_/g, ' '))}<span class="sub">${p.cameras.length} view${p.cameras.length > 1 ? 's' : ''}</span></td>
+          <td class="mono"><span class="conf"><i style="width:${Math.round(p.confidence * 100)}%"></i></span>${pct(p.confidence)}</td>
+          <td class="num">${fmtM(p.distance_m)}</td>
+          <td><span class="chip ${p.review === 'confirmed' ? 'green' : p.review === 'rejected' ? 'red' : 'amber'}">${esc(p.review.toUpperCase())}</span></td>
+        </tr>`).join('')}</tbody></table>`;
+    } else if (state.tab === 'public') {
+      const rows = d.public_cameras.map((c, i) => `
+        <tr data-type="public" data-id="${esc(c.id)}" class="${isSel('public', c.id) ? 'sel' : ''}" style="animation-delay:${Math.min(i, 20) * 18}ms">
+          <td><b>${esc(c.name)}</b><span class="sub">${esc(c.agency)}</span></td>
+          <td class="num">${fmtM(c.distance_m)}</td>
+          <td class="mono">site is ${esc(c.site_direction)} of camera</td>
+          <td><span class="chip ${c.likelihood === 'likely in view' ? 'violet' : ''}">${esc(c.likelihood.toUpperCase())}</span></td>
+          <td>${esc(c.note)}</td>
+        </tr>`).join('');
+      const street = d.street_cameras.map((c, i) => `
+        <tr data-type="street" data-id="${i}" class="${isSel('street', String(i)) ? 'sel' : ''}">
+          <td><b>${esc(c.camera_type.replace(/_/g, ' '))} camera on street furniture</b><span class="sub">seen in a street-level photo</span></td>
+          <td class="num"></td><td class="mono">bearing ${Math.round(c.bearing)}°</td>
+          <td><span class="chip amber">EVIDENCE PHOTO</span></td><td>Likely owned by the city or state. Ask the roads authority.</td>
+        </tr>`).join('');
+      if (!rows && !street) html = `<div class="empty">${publicEmpty(d)}</div>`;
+      else html = `<table><thead><tr><th>CAMERA</th><th class="num">DIST</th><th>GEOMETRY</th><th>CHANCE OF VIEW</th><th>WHAT THE AGENCY SAYS / NEXT STEP</th></tr></thead><tbody>${rows}${street}</tbody></table>`;
+    } else {
+      if (!d.osm_cameras.length) html = '<div class="empty">No cameras are already mapped in OpenStreetMap around this point. That is normal: most private cameras are not mapped, which is why the photo scan matters.</div>';
+      else html = `<table><thead><tr><th>TYPE</th><th>ZONE</th><th>OPERATOR</th><th class="num">DIST</th><th>FACING</th><th>ADDRESS (IF ON A BUILDING)</th></tr></thead><tbody>${d.osm_cameras.map((c, i) => `
+        <tr data-type="lead" data-id="${esc(c.id)}" class="${isSel('lead', c.id) ? 'sel' : ''}" style="animation-delay:${Math.min(i, 20) * 18}ms">
+          <td><b>${esc(c.kind)}</b><span class="sub">${esc([c.camera_type, c.mount].filter(Boolean).join(' · ') || 'mapped by OSM contributors')}</span></td>
+          <td>${esc(c.zone || c.scope || '—')}</td><td>${esc(c.operator || '—')}</td>
+          <td class="num">${fmtM(c.distance_m)}</td><td class="mono">${c.direction == null ? '—' : `${Math.round(c.direction)}°`}</td>
+          <td>${esc(c.address_text || '—')}</td>
+        </tr>`).join('')}</tbody></table>`;
+    }
+    wrap.innerHTML = html;
+  }
+
+  function premisesEmpty(d) {
+    const st = d.stages;
+    if (st.vision === 'running') return `Scanning street-level photos for cameras: <b>${d.progress.frames_done}/${d.progress.frames_total}</b> views done. Confirmed cameras appear here with their evidence photo.`;
+    if (st.imagery === 'running' || st.vision === 'pending') return 'Looking for street-level photos around the site…';
+    if (!d.providers.mapillary) return 'Street-level imagery is switched off, so no cameras can be shown here yet. Add <code>MAPILLARY_TOKEN</code> (free) and <code>ANTHROPIC_API_KEY</code> to the <code>.env</code> file and restart the server. Nothing is listed here without a photo in which the camera is visible.';
+    if (!d.providers.vision) return 'Street-level photos were found, but camera detection is switched off. Add <code>ANTHROPIC_API_KEY</code> to the <code>.env</code> file and restart the server.';
+    if (st.vision === 'error') return 'Camera detection failed. See the live feed for the reason.';
+    if (!d.frames.length) return 'No street-level photos exist within range of this point, so no camera can be evidenced here.';
+    return `<b>${d.frames.length}</b> street-level views were scanned and no camera could be confirmed. Nothing is listed without visible evidence.`;
+  }
+  function publicEmpty(d) {
+    if (d.stages.public === 'running') return 'Checking state traffic-camera feeds…';
+    const cov = d.public_coverage;
+    if (cov.checked.length) return `<b>${esc(cov.checked.join(', '))}</b> publishes no traffic camera within 800 m of this point.`;
+    return `No public traffic-camera feed is integrated for ${esc(d.site.state || 'this location')} yet. Covered so far: ${esc(cov.covered_states.join(', '))}.`;
+  }
+
+  // ------------------------------------------------------------------ detail panel
+  function renderDetail() {
+    const d = state.data;
+    const el = $('detail');
+    if (!d) { el.innerHTML = introHtml(); return; }
+    const sel = state.sel;
+    let html = '';
+    if (sel && sel.type === 'premises') {
+      const p = d.premises.find((x) => x.id === sel.id);
+      if (p) html = premisesHtml(p);
+    } else if (sel && sel.type === 'business') {
+      const b = d.businesses.find((x) => x.id === sel.id);
+      if (b) html = businessHtml(b);
+    } else if (sel && sel.type === 'public') {
+      const c = d.public_cameras.find((x) => x.id === sel.id);
+      if (c) html = publicHtml(c);
+    } else if (sel && sel.type === 'lead') {
+      const c = d.osm_cameras.find((x) => x.id === sel.id);
+      if (c) html = leadHtml(c);
+    } else if (sel && sel.type === 'street') {
+      const c = d.street_cameras[Number(sel.id)];
+      if (c) html = streetHtml(c);
+    }
+    el.innerHTML = html || summaryHtml(d);
+  }
+
+  const kv = (rows) => `<dl class="kv">${rows.filter((r) => r && r[1]).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>`;
+
+  function introHtml() {
+    return `<div class="pad"><div class="kicker">HOW IT WORKS</div>
+      <p class="lead">Give it the coordinate of a crash. It returns who to write to before the footage is overwritten.</p></div>
+      <div class="pad">${kv([
+        ['LIST 1', 'Businesses within the radius, with address, phone and website.'],
+        ['LIST 2', 'Premises with a camera that is <b>visible in a street-level photo</b>. Each has an evidence image and a mailing address. Nothing is listed without visible evidence.'],
+        ['PUBLIC', 'State traffic cameras near the site. These need a records request to the agency, not a letter.'],
+        ['LEADS', 'Cameras other people already mapped. Useful hints, but not evidence.'],
+      ])}</div>`;
+  }
+
+  function summaryHtml(d) {
+    const live = d.premises.filter((p) => p.review !== 'rejected');
+    const complete = d.businesses.filter((b) => b.address_complete).length;
+    return `<div class="pad"><div class="kicker">CASE SUMMARY</div>
+        <h2>${esc(d.site.label || 'Crash site')}</h2>
+        <div class="mono" style="color:var(--dim);font-size:11px">${d.site.lat.toFixed(6)}, ${d.site.lon.toFixed(6)}</div></div>
+      <div class="pad"><div class="bignums">
+        <div><b style="color:var(--cyan)">${d.businesses.length}</b><span>BUSINESSES</span></div>
+        <div><b style="color:var(--amber)">${live.length}</b><span>CAMERA PREMISES</span></div>
+        <div><b style="color:var(--violet)">${d.public_cameras.length}</b><span>PUBLIC CAMS</span></div>
+      </div></div>
+      <div class="pad">${kv([
+        ['ADDRESSES', d.businesses.length ? `${complete} of ${d.businesses.length} businesses have a complete mailing address` : ''],
+        ['EVIDENCE', d.frames.length ? `${d.frames.length} street-level views checked, ${d.premises.reduce((n, p) => n + p.cameras.length, 0)} camera sightings confirmed` : ''],
+        ['LEADS', d.osm_cameras.length ? `${d.osm_cameras.length} cameras already mapped in OpenStreetMap` : ''],
+        ['AGENCIES', d.public_coverage.checked.length ? esc(d.public_coverage.checked.join(', ')) : ''],
+      ])}</div>
+      ${d.notes.length ? `<div class="pad"><div class="kicker">NOTES</div><ul class="flags">${d.notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul></div>` : ''}
+      <div class="pad"><p class="lead">Select a row or a map marker to inspect it.</p></div>`;
+  }
+
+  function premisesHtml(p) {
+    const idx = Math.min(state.evIndex, p.cameras.length - 1);
+    const c = p.cameras[idx];
+    const ev = safeUrl(c.evidence_url);
+    return `<div class="pad"><div class="kicker" style="color:var(--amber)">LIST 2 · PREMISES ${esc(p.id)}</div>
+        <h2>${p.address_text ? esc(p.address_text) : 'Address unresolved'}</h2>
+        <div><span class="chip amber">${esc(p.kind.toUpperCase())}</span> <span class="chip">${fmtM(p.distance_m)} FROM CRASH</span> <span class="chip ${p.review === 'confirmed' ? 'green' : p.review === 'rejected' ? 'red' : ''}">${esc(p.review.toUpperCase())}</span></div></div>
+      <div class="pad">
+        <div class="evidence" data-open="${esc(ev)}" title="Open full size"><span class="tag">TARGET LOCK</span><img src="${esc(ev)}" alt="Evidence photo with the camera boxed"></div>
+        ${p.cameras.length > 1 ? `<div class="thumbs">${p.cameras.map((x, i) => `<img data-ev="${i}" class="${i === idx ? 'on' : ''}" src="${esc(safeUrl(x.evidence_url))}" alt="View ${i + 1}">`).join('')}</div>` : ''}
+      </div>
+      <div class="pad actions">
+        <button class="btn ok ${p.review === 'confirmed' ? 'on' : ''}" data-review="confirmed">CONFIRM</button>
+        <button class="btn no ${p.review === 'rejected' ? 'on' : ''}" data-review="rejected">REJECT</button>
+        <button class="btn" data-copy="${esc(p.address_text)}">COPY ADDRESS</button>
+      </div>
+      ${p.flags.length ? `<div class="pad"><div class="kicker" style="color:var(--amber)">CHECK BEFORE MAILING</div><ul class="flags">${p.flags.map((f) => `<li>${esc(f)}</li>`).join('')}</ul></div>` : ''}
+      <div class="pad"><div class="kicker">THIS SIGHTING</div>${kv([
+        ['CAMERA', `${esc(c.camera_type.replace(/_/g, ' '))}, mounted on ${esc(c.mounted_on.replace(/_/g, ' '))}`],
+        ['CONFIDENCE', `<span class="conf"><i style="width:${Math.round(c.confidence * 100)}%"></i></span><span class="mono">${pct(c.confidence)}</span>`],
+        ['MODEL SAW', esc(c.what_i_see)],
+        ['PREMISES', esc(c.premises_description)],
+        ['SIGNAGE READ', esc(c.visible_text)],
+        ['TRACED BY', esc(c.method)],
+        ['LINE OF SIGHT', `<span class="mono">bearing ${Math.round(c.bearing)}°${c.range_m != null ? `, ${Math.round(c.range_m)} m from the photo position` : ''}</span>`],
+        ['PHOTO', `${esc(c.frame.provider || '')} ${c.frame.captured ? `· taken ${esc(c.frame.captured)}` : ''} ${link(c.frame.viewer_url, 'open original')}`],
+      ])}</div>
+      <div class="pad"><div class="kicker">ADDRESS SOURCE</div><p class="lead" style="margin:0">${esc(p.address_source || 'No address source found')}</p></div>
+      ${p.tenants.length ? `<div class="pad"><div class="kicker">BUSINESSES AT THIS BUILDING</div>${p.tenants.map((t) => `<div style="margin-bottom:6px"><b>${esc(t.name)}</b> <span class="mono" style="color:var(--dim)">${esc(t.phone)}</span> ${link(t.website, hostOf(t.website))}</div>`).join('')}</div>` : ''}`;
+  }
+
+  function businessHtml(b) {
+    return `<div class="pad"><div class="kicker">LIST 1 · BUSINESS</div><h2>${esc(b.name)}</h2>
+        <div><span class="chip cyan">${esc(b.category.toUpperCase())}</span> <span class="chip">${fmtM(b.distance_m)} FROM CRASH</span></div></div>
+      <div class="pad">${kv([
+        ['ADDRESS', b.address_text ? esc(b.address_text) : '<span style="color:var(--amber)">not resolved</span>'],
+        ['COMPLETE', b.address_complete ? '<span style="color:var(--green)">Yes: number, street, city, state, ZIP</span>' : '<span style="color:var(--amber)">No: check before mailing</span>'],
+        ['SOURCE', esc(b.address_source)],
+        ['PHONE', esc(b.phone)],
+        ['WEBSITE', link(b.website, hostOf(b.website))],
+        ['EMAIL', esc(b.email)],
+        ['HOURS', esc(b.opening_hours)],
+        ['RECORD', link(b.osm_url, 'OpenStreetMap entry')],
+      ])}</div>
+      <div class="pad actions"><button class="btn" data-copy="${esc(b.address_text)}">COPY ADDRESS</button></div>`;
+  }
+
+  function publicHtml(c) {
+    const img = safeUrl(c.image_url);
+    return `<div class="pad"><div class="kicker" style="color:var(--violet)">PUBLIC TRAFFIC CAMERA</div><h2>${esc(c.name)}</h2>
+        <div><span class="chip violet">${esc(c.agency.toUpperCase())}</span></div></div>
+      ${img ? `<div class="pad"><img class="snap" src="${esc(img)}" alt="Latest public snapshot from this camera" referrerpolicy="no-referrer"><p class="lead" style="font-size:11px">Latest public snapshot, straight from the agency.</p></div>` : ''}
+      <div class="pad"><div class="note">${esc(c.note)}</div></div>
+      <div class="pad">${kv([
+        ['DISTANCE', `<span class="mono">${fmtM(c.distance_m)}</span> · ${esc(c.likelihood)}`],
+        ['GEOMETRY', `The crash site is ${esc(c.site_direction)} of the camera (bearing ${Math.round(c.bearing_to_site)}°)`],
+        ['FACING', esc(c.facing)],
+        ['LIVE VIDEO', link(c.stream_url, 'stream')],
+        ['EARLIER SHOTS', (c.history_urls || []).slice(0, 12).map((u, i) => link(u, `-${i + 1}`)).join(' ')],
+        ['AGENCY SITE', link(c.page_url, hostOf(c.page_url))],
+      ])}</div>`;
+  }
+
+  function leadHtml(c) {
+    return `<div class="pad"><div class="kicker">MAPPED LEAD</div><h2>${esc(c.kind)} mapped in OpenStreetMap</h2>
+        <div><span class="chip cyan">${fmtM(c.distance_m)} FROM CRASH</span> ${c.public_agency ? '<span class="chip violet">LIKELY PUBLIC AGENCY</span>' : ''}</div></div>
+      <div class="pad"><div class="note amber">A volunteer mapped this camera. There is no photo of it here, so it is a lead, not evidence, and is not counted in List 2.</div></div>
+      <div class="pad">${kv([
+        ['ZONE', esc(c.zone || c.scope)], ['OPERATOR', esc(c.operator)], ['CAMERA', esc([c.camera_type, c.mount].filter(Boolean).join(', '))],
+        ['FACING', c.direction == null ? '' : `<span class="mono">${Math.round(c.direction)}°</span>`],
+        ['ADDRESS', esc(c.address_text)], ['NOTE', esc(c.description)], ['RECORD', link(c.osm_url, 'OpenStreetMap entry')],
+      ])}</div>`;
+  }
+
+  function streetHtml(c) {
+    const ev = safeUrl(c.evidence_url);
+    return `<div class="pad"><div class="kicker" style="color:var(--violet)">CAMERA ON STREET FURNITURE</div><h2>${esc(c.camera_type.replace(/_/g, ' '))} camera, ${esc(c.mounted_on.replace(/_/g, ' '))}</h2></div>
+      <div class="pad"><div class="evidence" data-open="${esc(ev)}"><span class="tag">TARGET LOCK</span><img src="${esc(ev)}" alt="Evidence photo"></div></div>
+      <div class="pad"><div class="note">Not a private premises. Cameras on signals and poles usually belong to the city or state roads authority.</div></div>
+      <div class="pad">${kv([['MODEL SAW', esc(c.what_i_see)], ['CONFIDENCE', pct(c.confidence)], ['PHOTO', link(c.frame.viewer_url, 'open original')]])}</div>`;
+  }
+
+  // ------------------------------------------------------------------ selection + actions
+  function select(type, id, fly = true) {
+    const same = isSel(type, id);
+    state.sel = same ? null : { type, id: String(id) };
+    state.evIndex = 0;
+    const tabFor = { business: 'businesses', premises: 'premises', public: 'public', street: 'public', lead: 'leads' }[type];
+    if (!same && tabFor && tabFor !== state.tab) setTab(tabFor, false);
+    renderTable(); renderDetail(); renderMap();
+    if (same || !fly || !state.data) return;
+    const d = state.data;
+    const target = type === 'premises' ? d.premises.find((p) => p.id === id) && d.premises.find((p) => p.id === id).cameras[0]
+      : type === 'business' ? d.businesses.find((b) => b.id === id)
+        : type === 'public' ? d.public_cameras.find((c) => c.id === id)
+          : type === 'lead' ? d.osm_cameras.find((c) => c.id === id) : null;
+    if (target) {
+      state.userMoved = true;
+      map.easeTo({ center: [target.lon, target.lat], zoom: Math.max(map.getZoom(), type === 'public' ? 16.2 : 18.3), duration: 900 });
+    }
+    const row = $('tablewrap').querySelector('tr.sel');
+    if (row) row.scrollIntoView({ block: 'nearest' });
+  }
+
+  function setTab(tab, render = true) {
+    state.tab = tab;
+    document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('on', t.dataset.tab === tab));
+    if (render) renderTable();
+  }
+
+  async function review(verdict) {
+    const p = selectedPremises();
+    if (!p) return;
+    const next = p.review === verdict ? 'unreviewed' : verdict;
+    p.review = next;
+    renderAll();
+    try {
+      await fetch('/api/review', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: state.id, premises_id: p.id, review: next }) });
+    } catch (e) { /* the local state already reflects the choice */ }
+  }
+
+  $('tablewrap').addEventListener('click', (e) => {
+    if (e.target.closest('a')) return;
+    const tr = e.target.closest('tr[data-type]');
+    if (tr) select(tr.dataset.type, tr.dataset.id);
+  });
+  $('detail').addEventListener('click', (e) => {
+    const rv = e.target.closest('[data-review]');
+    if (rv) return review(rv.dataset.review);
+    const cp = e.target.closest('[data-copy]');
+    if (cp) {
+      const text = cp.dataset.copy;
+      if (text && navigator.clipboard) navigator.clipboard.writeText(text).then(() => { cp.textContent = 'COPIED'; setTimeout(() => { cp.textContent = 'COPY ADDRESS'; }, 1200); }).catch(() => {});
+      return;
+    }
+    const th = e.target.closest('[data-ev]');
+    if (th) { state.evIndex = Number(th.dataset.ev); renderDetail(); renderMap(); return; }
+    const op = e.target.closest('[data-open]');
+    if (op && op.dataset.open) window.open(op.dataset.open, '_blank', 'noopener');
+  });
+  document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => setTab(t.dataset.tab)));
+
+  // ------------------------------------------------------------------ exports
+  function csvRows() {
+    const d = state.data;
+    if (state.tab === 'businesses') return [['name', 'category', 'distance_m', 'address', 'address_complete', 'address_source', 'phone', 'website', 'email', 'lat', 'lon'],
+      ...d.businesses.map((b) => [b.name, b.category, b.distance_m, b.address_text, b.address_complete, b.address_source, b.phone, b.website, b.email, b.lat, b.lon])];
+    if (state.tab === 'premises') return [['id', 'address', 'address_complete', 'address_source', 'kind', 'review', 'confidence', 'camera_type', 'views', 'distance_m', 'checks', 'evidence_image', 'photo_source'],
+      ...d.premises.map((p) => [p.id, p.address_text, p.address_complete, p.address_source, p.kind, p.review, p.confidence, p.cameras[0].camera_type, p.cameras.length, p.distance_m, p.flags.join(' | '), location.origin + p.cameras[0].evidence_url, p.cameras[0].frame.viewer_url])];
+    if (state.tab === 'public') return [['agency', 'camera', 'distance_m', 'site_direction_from_camera', 'likelihood', 'note', 'snapshot_url', 'lat', 'lon'],
+      ...d.public_cameras.map((c) => [c.agency, c.name, c.distance_m, c.site_direction, c.likelihood, c.note, c.image_url, c.lat, c.lon])];
+    return [['type', 'zone', 'operator', 'distance_m', 'direction', 'address', 'osm_url'],
+      ...d.osm_cameras.map((c) => [c.kind, c.zone, c.operator, c.distance_m, c.direction, c.address_text, c.osm_url])];
+  }
+  $('btn-csv').addEventListener('click', () => {
+    if (!state.data) return;
+    // Leading = + - @ are neutralised so a spreadsheet never runs map data as a formula.
+    const cell = (v) => { let s = String(v ?? ''); if (/^[=+\-@]/.test(s)) s = `'${s}`; return `"${s.replace(/"/g, '""')}"`; };
+    const csv = csvRows().map((r) => r.map(cell).join(',')).join('\r\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+    a.download = `swanveillance_${state.tab}_${state.data.site.lat.toFixed(5)}_${state.data.site.lon.toFixed(5)}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  });
+
+  $('btn-pack').addEventListener('click', () => {
+    const d = state.data;
+    if (!d) return;
+    const prem = d.premises.filter((p) => p.review !== 'rejected');
+    const w = window.open('', '_blank');
+    if (!w) return;
+    const css = 'body{font:13px/1.5 system-ui,sans-serif;color:#111;margin:32px;max-width:900px}h1{font-size:22px;margin:0}h2{font-size:15px;margin:28px 0 8px;border-bottom:2px solid #111;padding-bottom:4px}table{border-collapse:collapse;width:100%;font-size:12px}td,th{border:1px solid #bbb;padding:5px 7px;text-align:left;vertical-align:top}th{background:#eee}.p{break-inside:avoid;border:1px solid #bbb;padding:12px;margin:12px 0}.p img{width:100%;display:block;margin:8px 0}.m{color:#555;font-size:11.5px}.w{color:#a15c00}@media print{body{margin:12mm}}';
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Preservation pack ${esc(d.site.lat.toFixed(5))}, ${esc(d.site.lon.toFixed(5))}</title><style>${css}</style></head><body>
+      <h1>Footage preservation pack</h1>
+      <p class="m">Crash site ${esc(d.site.lat.toFixed(6))}, ${esc(d.site.lon.toFixed(6))}${d.site.label ? ` (near ${esc(d.site.label)})` : ''} · radius ${Math.round(d.site.radius_m)} m · generated ${esc(new Date().toISOString().slice(0, 16).replace('T', ' '))} UTC · public data only</p>
+      <h2>List 2. Premises with a visible camera (${prem.length})</h2>
+      ${prem.length ? prem.map((p) => `<div class="p"><b>${esc(p.id)} · ${esc(p.address_text || 'Address unresolved')}</b> <span class="m">(${esc(p.review)}, ${pct(p.confidence)} confidence, ${fmtM(p.distance_m)} from the crash)</span>
+        <img src="${esc(location.origin + p.cameras[0].evidence_url)}" alt="Evidence">
+        <div class="m">Camera: ${esc(p.cameras[0].camera_type.replace(/_/g, ' '))}. ${esc(p.cameras[0].what_i_see)} Address source: ${esc(p.address_source || 'none')}. Photo: ${esc(p.cameras[0].frame.viewer_url || '')}</div>
+        ${p.flags.map((f) => `<div class="w">Check: ${esc(f)}</div>`).join('')}</div>`).join('') : '<p>No premises with a camera visible in street-level imagery.</p>'}
+      <h2>List 1. Businesses within ${Math.round(d.site.radius_m)} m (${d.businesses.length})</h2>
+      <table><tr><th>Business</th><th>Mailing address</th><th>Phone</th><th>Website / email</th><th>Dist</th></tr>${d.businesses.map((b) => `<tr><td>${esc(b.name)}<div class="m">${esc(b.category)}</div></td><td>${esc(b.address_text)}${b.address_complete ? '' : '<div class="w">incomplete</div>'}</td><td>${esc(b.phone)}</td><td>${esc(b.website)} ${esc(b.email)}</td><td>${fmtM(b.distance_m)}</td></tr>`).join('')}</table>
+      <h2>Public traffic cameras (${d.public_cameras.length})</h2>
+      ${d.public_cameras.length ? `<table><tr><th>Agency</th><th>Camera</th><th>Dist</th><th>Note</th></tr>${d.public_cameras.map((c) => `<tr><td>${esc(c.agency)}</td><td>${esc(c.name)}</td><td>${fmtM(c.distance_m)}</td><td>${esc(c.note)}</td></tr>`).join('')}</table>` : '<p>None found.</p>'}
+      <p class="m">Sources: OpenStreetMap contributors (ODbL), Mapillary street-level imagery (CC BY-SA), state DOT camera feeds. Addresses marked "check" need verification before mailing.</p>
+      </body></html>`;
+    w.document.open(); w.document.write(html); w.document.close();
+  });
+
+  // ------------------------------------------------------------------ sweep lifecycle
+  function renderAll() { renderTop(); renderStages(); renderTable(); renderDetail(); renderMap(); }
+
+  function apply(payload) {
+    state.id = payload.id;
+    state.version = payload.version;
+    state.status = payload.status;
+    state.data = payload.result;
+    renderFeed(payload.events || []);
+    renderAll();
+  }
+
+  async function poll() {
+    clearTimeout(state.pollTimer);
+    if (!state.id) return;
+    try {
+      const res = await fetch(`/api/sweep/${encodeURIComponent(state.id)}?v=${state.version}`);
+      const payload = await res.json();
+      if (!payload.unchanged && payload.result) apply(payload);
+      else if (state.data && state.status === 'running') { state.data.elapsed_s += 0.7; $('n-clock').textContent = state.data.elapsed_s.toFixed(1); }
+    } catch (e) { /* server restarting: keep trying */ }
+    if (state.status === 'running') state.pollTimer = setTimeout(poll, 700);
+    else loadCases();
+  }
+
+  function parseCoord(text) {
+    const m = String(text).match(/(-?\d{1,2}(?:\.\d+)?)\s*[,\s]\s*(-?\d{1,3}(?:\.\d+)?)/);
+    if (!m) return null;
+    const lat = Number(m[1]), lon = Number(m[2]);
+    return Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? [lat, lon] : null;
+  }
+
+  function resetView() {
+    state.sel = null; state.feedCount = 0; state.version = 0; state.userMoved = false; state.evIndex = 0; state.counters = {};
+    $('feed').innerHTML = '';
+    for (const [, m] of markers) m.marker.remove();
+    markers.clear();
+  }
+
+  function flyToSite(lat, lon, radius) {
+    map.flyTo({ center: [lon, lat], zoom: 17.5 - Math.log2(radius / 100), pitch: state.three ? 56 : 0, bearing: -18, duration: 2600, essential: true });
+  }
+
+  async function run() {
+    const c = parseCoord($('coord').value);
+    $('coord').classList.toggle('bad', !c);
+    if (!c || state.status === 'running') return;
+    const radius = Number($('radius').value);
+    resetView();
+    placeCrash(c[0], c[1]);
+    flyToSite(c[0], c[1], radius);
+    try {
+      const res = await fetch('/api/sweep', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lat: c[0], lon: c[1], radius_m: radius, max_images: Number($('depth').value) }) });
+      const out = await res.json();
+      if (!out.id) throw new Error(out.error || 'sweep refused');
+      state.id = out.id; state.status = 'running';
+      history.replaceState(null, '', `?case=${encodeURIComponent(out.id)}`);
+      poll();
+    } catch (e) {
+      $('feed').innerHTML = '';
+      const ln = document.createElement('div'); ln.className = 'ln error'; ln.textContent = `Could not start the sweep: ${e.message}`;
+      $('feed').appendChild(ln);
+    }
+  }
+
+  async function loadCase(id) {
+    try {
+      const res = await fetch(`/api/sweep/${encodeURIComponent(id)}`);
+      const payload = await res.json();
+      if (!payload.result) return;
+      resetView();
+      const s = payload.result.site;
+      $('coord').value = `${s.lat}, ${s.lon}`;
+      apply(payload);
+      map.jumpTo({ center: [s.lon, s.lat], zoom: 17.5 - Math.log2(s.radius_m / 100), pitch: state.three ? 56 : 0, bearing: -18 });
+      if (payload.status === 'running') poll();
+      const sel = params.get('sel');
+      if (sel && sel.includes(':')) { const [t, i] = sel.split(':'); select(t, i, false); }
+    } catch (e) { /* unknown case id */ }
+  }
+
+  async function loadCases() {
+    try {
+      const { cases } = await (await fetch('/api/cases')).json();
+      const selEl = $('cases');
+      selEl.innerHTML = '<option value="">Saved cases…</option>';
+      for (const c of cases) {
+        const o = document.createElement('option');
+        o.value = c.id;
+        o.textContent = `${c.site.label || `${c.site.lat}, ${c.site.lon}`} · ${c.businesses}B ${c.premises}P ${c.public_cameras}C`;
+        selEl.appendChild(o);
+      }
+    } catch (e) { /* no saved cases yet */ }
+  }
+
+  function setPicking(on) {
+    state.picking = on;
+    $('mapwrap').classList.toggle('picking', on);
+    $('btn-pick').classList.toggle('on', on);
+  }
+
+  $('btn-run').addEventListener('click', run);
+  $('coord').addEventListener('keydown', (e) => { if (e.key === 'Enter') run(); });
+  $('btn-pick').addEventListener('click', () => setPicking(!state.picking));
+  $('btn-random').addEventListener('click', () => {
+    const [name, lat, lon] = SITES[Math.floor(Math.random() * SITES.length)];
+    $('coord').value = `${lat}, ${lon}`;
+    $('coord').classList.remove('bad');
+    $('case-label').textContent = `Demo site: ${name}`;
+    placeCrash(lat, lon);
+    map.flyTo({ center: [lon, lat], zoom: 16.4, pitch: state.three ? 50 : 0, duration: 1800 });
+  });
+  $('cases').addEventListener('change', (e) => { if (e.target.value) { history.replaceState(null, '', `?case=${encodeURIComponent(e.target.value)}`); loadCase(e.target.value); } });
+  $('btn-3d').addEventListener('click', () => {
+    state.three = !state.three;
+    $('btn-3d').classList.toggle('on', state.three);
+    map.easeTo({ pitch: state.three ? 56 : 0, duration: 700 });
+    renderMap();
+  });
+  $('btn-orbit').addEventListener('click', () => { state.orbit = !state.orbit; state.userMoved = false; $('btn-orbit').classList.toggle('on', state.orbit); });
+  $('btn-sat').addEventListener('click', () => {
+    state.sat = !state.sat;
+    $('btn-sat').classList.toggle('on', state.sat);
+    map.setLayoutProperty('sat', 'visibility', state.sat ? 'visible' : 'none');
+    map.setPaintProperty('bld-3d', 'fill-extrusion-opacity', state.sat ? 0.55 : 0.8);
+  });
+
+  // ------------------------------------------------------------------ boot
+  async function boot() {
+    renderStages(); renderTable(); renderDetail();
+    try { state.config = await (await fetch('/api/config')).json(); } catch (e) { state.config = {}; }
+    renderKeys();
+    const c = state.config;
+    const lines = [
+      ['MAP DATA · OPENSTREETMAP', true, 'ONLINE'],
+      [`PUBLIC TRAFFIC CAMERAS · ${(c.covered_states || []).length} STATES`, true, 'ONLINE'],
+      ['STREET-LEVEL PHOTOS · MAPILLARY', !!c.mapillary, c.mapillary ? 'ONLINE' : 'NO TOKEN'],
+      [`CAMERA DETECTION · ${(c.vision_model || 'CLAUDE').toUpperCase()}`, !!c.vision, c.vision ? 'ONLINE' : 'NO KEY'],
+    ];
+    const box = $('boot-lines');
+    lines.forEach(([label, ok, text], i) => {
+      const l = document.createElement('div'); l.className = 'l'; l.style.animationDelay = `${150 + i * 190}ms`;
+      const a = document.createElement('span'); a.textContent = label;
+      const b = document.createElement('b'); b.className = ok ? 'ok' : 'off'; b.textContent = text;
+      l.append(a, b); box.appendChild(l);
+    });
+    const dismiss = () => $('boot').classList.add('gone');
+    setTimeout(dismiss, params.has('noboot') ? 0 : 1500);
+    $('boot').addEventListener('click', dismiss);
+    loadCases();
+    if (params.get('case')) loadCase(params.get('case'));
+    else if (params.get('site')) { $('coord').value = params.get('site'); run(); }
+  }
+  boot();
+})();

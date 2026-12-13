@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Swanveillance · footage preservation console</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet">
+<link href="/web/style.css" rel="stylesheet">
+</head>
+<body>
+
+<div id="boot">
+  <div class="box">
+    <div class="logo"><span>◈</span> SWANVEILLANCE</div>
+    <div class="tagline">FOOTAGE PRESERVATION CONSOLE</div>
+    <div id="boot-lines"></div>
+    <div class="barr"><i></i></div>
+  </div>
+</div>
+
+<div id="app">
+  <header class="topbar">
+    <div class="brand"><span class="mark">◈</span>SWANVEILLANCE<span class="sub">FOOTAGE PRESERVATION</span></div>
+    <div class="case">
+      <div class="label" id="case-label">No active case. Enter a crash coordinate to begin.</div>
+      <div class="coord" id="case-coord">--.------, ---.------</div>
+    </div>
+    <div class="counters">
+      <div class="counter"><b id="n-biz">0</b><span>BUSINESSES</span></div>
+      <div class="counter amber"><b id="n-prem">0</b><span>CAMERA PREMISES</span></div>
+      <div class="counter violet"><b id="n-pub">0</b><span>PUBLIC CAMS</span></div>
+      <div class="counter plain"><b id="n-clock">0.0</b><span>SECONDS</span></div>
+    </div>
+    <button class="btn amber" id="btn-pack" disabled>EXPORT PRESERVATION PACK</button>
+  </header>
+
+  <aside class="panel rail">
+    <div class="sec">
+      <h3>CRASH SITE</h3>
+      <input class="field" id="coord" placeholder="latitude, longitude" spellcheck="false" autocomplete="off" aria-label="Crash coordinate as latitude, longitude">
+      <div class="row">
+        <button class="btn small grow" id="btn-pick" title="Click a point on the map">PICK ON MAP</button>
+        <button class="btn small grow" id="btn-random" title="Load a random demo crash site">RANDOM SITE</button>
+      </div>
+      <div class="row">
+        <label class="opt">RADIUS
+          <select class="field" id="radius">
+            <option value="75">75 m</option><option value="100" selected>100 m</option><option value="150">150 m</option><option value="200">200 m</option>
+          </select>
+        </label>
+        <label class="opt">PHOTOS TO SCAN
+          <select class="field" id="depth">
+            <option value="12">12 (fast)</option><option value="24" selected>24</option><option value="48">48 (thorough)</option>
+          </select>
+        </label>
+      </div>
+      <button class="btn primary" id="btn-run">RUN SWEEP</button>
+      <div class="row" style="margin-top:10px">
+        <select class="field" id="cases" aria-label="Saved cases"><option value="">Saved cases…</option></select>
+      </div>
+    </div>
+
+    <div class="sec">
+      <h3>PIPELINE</h3>
+      <div id="stages"></div>
+      <div class="keys" id="keys" style="margin-top:10px"></div>
+    </div>
+
+    <div class="sec feedwrap">
+      <h3>LIVE FEED</h3>
+      <div id="feed"><div class="idle">Standing by.</div></div>
+    </div>
+  </aside>
+
+  <main class="mapwrap" id="mapwrap">
+    <div id="map"></div>
+    <div class="hud vignette"></div>
+    <div class="hud scan"></div>
+    <div class="hud sweepline"></div>
+    <div class="hud corner tl"></div><div class="hud corner tr"></div><div class="hud corner bl"></div><div class="hud corner br"></div>
+    <div class="hud status" id="hud-status"><span class="dot"></span><span id="hud-text">STANDBY</span></div>
+    <div class="hud readout mono" id="hud-readout"></div>
+    <div class="pickhint">CLICK THE CRASH LOCATION</div>
+    <div class="mapctl">
+      <button class="btn small on" id="btn-3d" title="Tilt the map and extrude buildings">3D</button>
+      <button class="btn small on" id="btn-orbit" title="Slowly orbit the site while a sweep runs">ORBIT</button>
+      <button class="btn small" id="btn-sat" title="Switch to satellite imagery">SATELLITE</button>
+    </div>
+    <div class="legend">
+      <i style="background:var(--red);border-radius:50%"></i><span>CRASH SITE</span>
+      <i style="background:var(--cyan);transform:rotate(45deg) scale(.8)"></i><span>BUSINESS</span>
+      <i style="background:var(--amber)"></i><span>CAMERA WITH EVIDENCE</span>
+      <i style="border:1.5px solid var(--cyan);border-radius:50%"></i><span>MAPPED CAMERA (LEAD)</span>
+      <i style="width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-bottom:9px solid var(--violet)"></i><span>PUBLIC TRAFFIC CAMERA</span>
+    </div>
+  </main>
+
+  <section class="panel dock">
+    <div class="tabs" role="tablist">
+      <button class="tab on" data-tab="businesses" role="tab">LIST 1 · BUSINESSES<b id="t-biz">0</b></button>
+      <button class="tab" data-tab="premises" role="tab">LIST 2 · CAMERA PREMISES<b id="t-prem">0</b></button>
+      <button class="tab" data-tab="public" role="tab">PUBLIC CAMERAS<b id="t-pub">0</b></button>
+      <button class="tab" data-tab="leads" role="tab">MAPPED LEADS<b id="t-leads">0</b></button>
+      <span class="spacer"></span>
+      <button class="btn small" id="btn-csv" disabled title="Download the open list as CSV">CSV</button>
+    </div>
+    <div class="tablewrap" id="tablewrap"></div>
+  </section>
+
+  <aside class="panel detail" id="detail"></aside>
+</div>
+
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script src="/web/app.js"></script>
+</body>
+</html>

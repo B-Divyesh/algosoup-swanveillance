@@ -20,7 +20,7 @@ from typing import Callable, Optional
 from . import net
 from .geo import bearing_deg, compass, haversine_m
 
-FEED_TTL = 3600.0  # camera inventories change slowly
+FEED_TTL = 6 * 3600.0  # camera inventories change slowly
 
 GENERIC_NOTE = (
     "Public agency camera. Traffic cameras usually stream live and are not recorded; ask the agency at once "
@@ -55,7 +55,7 @@ _TAG_RE = re.compile(r"<[^>]+>")
 
 def _platform511_detail(host: str, cam_id: str) -> dict:
     """Camera name and the site's own statement about recording, if it makes one."""
-    key = f"511-tooltip:{host}:{cam_id}"
+    key = f"511-tooltip-v2:{host}:{cam_id}"
     hit = net.cache_get(key, 7 * 86400)
     if hit is not None:
         return hit
@@ -69,7 +69,8 @@ def _platform511_detail(host: str, cam_id: str) -> dict:
         if m:
             detail["name"] = html.unescape(_TAG_RE.sub("", m.group(1))).strip()
         text = re.sub(r"\s+", " ", html.unescape(_TAG_RE.sub(" ", page)))
-        note = re.search(r"[A-Z][^.]{0,80}\b(?:not|neither|never)\b[^.]{0,80}\brecord\w*[^.]{0,40}\.", text)
+        # e.g. FL511: "Video and images are neither stored nor recorded."
+        note = re.search(r"[A-Z][a-z]+(?: [a-z]+){0,6} (?:are|is) (?:not|neither|never)\b[^.]{0,60}\brecord\w*[^.]{0,30}\.", text)
         if note:
             detail["note"] = note.group(0).strip()
         net.cache_put(key, detail)
@@ -178,11 +179,46 @@ def _safe_district(district: int) -> list[dict]:
         return []
 
 
+# --------------------------------------------------------------------------- City of Austin (open data portal)
+
+AUSTIN_NOTE = ("City of Austin traffic camera. The city publishes a live snapshot only; ask Austin Transportation "
+               "at once whether any recording exists and send a public-records request.")
+
+
+def _austin(lat: float, lon: float, radius_m: float) -> list[dict]:
+    rows = net.get_json(
+        "https://data.austintexas.gov/resource/b4k4-adkb.json", params={"$limit": 5000}, timeout=40, ttl=FEED_TTL
+    )
+    out = []
+    for row in rows:
+        coords = (row.get("location") or {}).get("coordinates") or []
+        if len(coords) != 2 or row.get("camera_status") != "TURNED_ON":
+            continue
+        clon, clat = float(coords[0]), float(coords[1])
+        if haversine_m(lat, lon, clat, clon) > radius_m:
+            continue
+        out.append({
+            "id": f"austin:{row.get('camera_id', '')}",
+            "agency": "City of Austin (Austin Transportation)",
+            "name": " ".join((row.get("location_name") or "Traffic camera").split()),
+            "lat": clat, "lon": clon,
+            "image_url": row.get("screenshot_address", ""),
+            "stream_url": "",
+            "history_urls": [],
+            "page_url": "https://data.austintexas.gov/Transportation-and-Mobility/Traffic-Cameras/b4k4-adkb",
+            "facing": "",
+            "agency_note": AUSTIN_NOTE,
+        })
+    return out
+
+
 # --------------------------------------------------------------------------- registry
 
 SOURCES: list[dict] = [
     {"key": "caltrans", "states": ["CA"], "agency": "Caltrans (California DOT)", "bbox": (32.4, -124.6, 42.1, -114.0),
      "nearby": _caltrans},
+    {"key": "austin", "states": ["TX"], "area": "Austin TX", "agency": "City of Austin (Austin Transportation)",
+     "bbox": (30.05, -98.05, 30.65, -97.45), "nearby": _austin},
     {"key": "fl511", "states": ["FL"], "agency": "Florida DOT (FL511)", "bbox": (24.3, -87.7, 31.1, -79.8),
      "nearby": _platform511("fl511.com", "Florida DOT (FL511)")},
     {"key": "511ga", "states": ["GA"], "agency": "Georgia DOT (511GA)", "bbox": (30.3, -85.7, 35.1, -80.7),
@@ -205,15 +241,22 @@ SOURCES: list[dict] = [
      "nearby": _platform511("511.alaska.gov", "Alaska DOT&PF (511 Alaska)")},
 ]
 
-COVERED_STATES = sorted({s for src in SOURCES for s in src["states"]})
+# What is covered, for display: whole states, plus cities that publish their own feed.
+COVERED_STATES = sorted({s for src in SOURCES if not src.get("area") for s in src["states"]}) + sorted(
+    src["area"] for src in SOURCES if src.get("area"))
 
 
-def nearby(lat: float, lon: float, radius_m: float = 800.0, log: Optional[Callable[[str], None]] = None) -> dict:
+def nearby(lat: float, lon: float, radius_m: float = 800.0, log: Optional[Callable[[str], None]] = None,
+           state: str = "") -> dict:
     """Public-agency cameras within radius_m of a point.
 
+    When the two-letter state is known only that state's agencies are asked;
+    otherwise every agency whose bounding box contains the point.
     Returns {"cameras": [...], "checked": [agency, ...], "failed": [agency, ...]}.
     """
     sources = [s for s in SOURCES if _in_bbox(lat, lon, s["bbox"])]
+    if state:
+        sources = [s for s in sources if state.upper() in s["states"]]
     cameras: list[dict] = []
     checked: list[str] = []
     failed: list[str] = []

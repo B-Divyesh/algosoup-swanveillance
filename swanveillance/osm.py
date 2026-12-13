@@ -202,6 +202,23 @@ def _direction(tags: dict) -> Optional[float]:
         return CARDINALS.get(first.upper())
 
 
+DEFAULT_HEIGHT = {"house": 6.0, "detached": 6.0, "residential": 7.0, "garage": 3.0, "garages": 3.0, "shed": 2.5,
+                  "roof": 4.0, "retail": 6.0, "commercial": 10.0, "office": 16.0, "apartments": 13.0, "hotel": 20.0,
+                  "industrial": 8.0, "warehouse": 8.0}
+
+
+def _height(tags: dict) -> float:
+    """Building height in metres for the 3D view: tagged height, else storeys, else a guess by type."""
+    try:
+        return max(2.0, min(400.0, float(str(tags.get("height", "")).split()[0])))
+    except (ValueError, IndexError):
+        pass
+    try:
+        return max(2.5, min(400.0, float(tags.get("building:levels", "")) * 3.3))
+    except ValueError:
+        return DEFAULT_HEIGHT.get(tags.get("building", ""), 7.0)
+
+
 def _clean_url(url: str) -> str:
     url = (url or "").strip()
     if url and not re.match(r"^https?://", url, re.I):
@@ -267,6 +284,7 @@ class Area:
                     self.buildings.append({
                         "id": bid, "ring": ring, "xy": xy, "tags": tags, "name": tags.get("name", ""),
                         "kind": tags.get("building", "yes"),
+                        "height_m": _height(tags),
                         "address": address_from_tags(tags), "centroid": [clat, clon],
                         "distance_m": round(dist_point_polygon(0.0, 0.0, xy), 1),
                     })

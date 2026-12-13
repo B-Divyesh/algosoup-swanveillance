@@ -1,0 +1,568 @@
+"""The sweep: one crash coordinate in, three lists out.
+
+  List 1  businesses within the radius, with contact details
+  List 2  premises with a camera that is visible in a street-level photo,
+          each with a mailable address and an evidence image
+  List 3  public-agency traffic cameras (a records request, not a letter)
+
+Three independent strands run in parallel and publish as they go, so the map
+fills in while the slower work (address lookups, vision) is still running.
+"""
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Optional
+
+from . import config, dot, geocode, imagery, net, osm, vision
+from .geo import compass, destination, haversine_m, lateral_offset, point_in_polygon, ray_hit_polygon
+
+PUBLIC_RADIUS_M = 800.0       # traffic cameras sit on tall poles and see a long way
+MAX_CAMERA_RANGE_M = 90.0     # how far from the photographer a spotted camera can plausibly be
+RAY_OFFSETS = (0.0, -4.0, 4.0, -8.0, 8.0, -12.0, 12.0)  # compass headings in photo metadata are not exact
+RESIDENTIAL = {"house", "detached", "residential", "apartments", "semidetached_house", "terrace", "bungalow",
+               "dormitory", "cabin", "static_caravan", "garage", "garages"}
+
+JOBS: dict[str, "Job"] = {}
+_jobs_lock = threading.Lock()
+
+
+class Job:
+    def __init__(self, lat: float, lon: float, radius_m: float, max_images: int):
+        self.id = time.strftime("%Y%m%d-%H%M%S") + f"_{lat:.5f}_{lon:.5f}"
+        self.lat, self.lon = lat, lon
+        self.radius_m = radius_m
+        self.max_images = max_images
+        self.dir = config.CASES_DIR / self.id
+        self.lock = threading.RLock()
+        self.version = 0
+        self.status = "running"
+        self.started = time.time()
+        self.events: list[dict] = []
+        self.area: Optional[osm.Area] = None
+        self.area_ready = threading.Event()
+        self._addr_cache: dict[str, dict] = {}
+        self._evidence_n = 0
+        self.finished = 0.0
+        self.result: dict = {
+            "site": {"lat": lat, "lon": lon, "radius_m": radius_m, "label": "", "city": "", "state": "", "postcode": ""},
+            "businesses": [], "buildings": [], "osm_cameras": [], "public_cameras": [], "premises": [],
+            "street_cameras": [], "frames": [],
+            "stages": {"map": "running", "addresses": "pending", "public": "running", "imagery": "running",
+                       "vision": "pending"},
+            "progress": {"frames_total": 0, "frames_done": 0},
+            "public_coverage": {"checked": [], "failed": [], "covered_states": dot.COVERED_STATES},
+            "notes": [],
+            "providers": config.providers(),
+            "elapsed_s": 0.0,
+        }
+
+    # -- state
+    def log(self, stage: str, message: str, level: str = "info") -> None:
+        with self.lock:
+            self.events.append({"t": round(time.time() - self.started, 1), "stage": stage, "message": message,
+                                "level": level})
+            self.version += 1
+
+    def set(self, **fields) -> None:
+        with self.lock:
+            self.result.update(fields)
+            self.version += 1
+
+    def stage(self, name: str, state: str) -> None:
+        with self.lock:
+            self.result["stages"][name] = state
+            self.version += 1
+
+    def note(self, text: str) -> None:
+        with self.lock:
+            if text not in self.result["notes"]:
+                self.result["notes"].append(text)
+            self.version += 1
+
+    def snapshot(self) -> str:
+        with self.lock:
+            self.result["elapsed_s"] = round((self.finished if self.status != "running" else time.time()) - self.started, 1)
+            return json.dumps({"id": self.id, "status": self.status, "version": self.version,
+                               "events": self.events, "result": self.result})
+
+
+# --------------------------------------------------------------------------- strand 1: the map
+
+def _site_context(job: Job) -> None:
+    ctx = geocode.reverse(job.lat, job.lon)
+    if not ctx:
+        return
+    street = " ".join(p for p in (ctx.get("number"), ctx.get("street")) if p)
+    label = ", ".join(p for p in (street, ctx.get("city"), ctx.get("state")) if p)
+    with job.lock:
+        job.result["site"].update({"label": label, "city": ctx.get("city", ""), "state": ctx.get("state", ""),
+                                   "postcode": ctx.get("postcode", ""), "country": ctx.get("country", "")})
+        job.version += 1
+    if ctx.get("country") and ctx["country"] != "us":
+        job.note("This point is outside the United States. The tool is built for US addresses.")
+
+
+def _complete_address(job: Job, lat: float, lon: float, addr: dict, source: str) -> tuple[dict, str]:
+    """Fill what is missing from a reverse geocode at the same point."""
+    if osm.address_complete(addr):
+        return addr, source
+    found = geocode.reverse(lat, lon)
+    if not found:
+        return addr, source
+    had_street = bool(addr.get("number") and addr.get("street"))
+    merged = osm.merge_address(addr, found)
+    if had_street:
+        source = f"{source} + {found['source']} for city/ZIP" if source else found["source"]
+    elif merged.get("number") and merged.get("street"):
+        source = f"{found['source']} reverse geocode"
+    return merged, source
+
+
+def _strand_map(job: Job) -> None:
+    try:
+        fetch_radius = max(job.radius_m, 120.0) + 60.0
+        area = osm.load_area(job.lat, job.lon, fetch_radius)
+        job.area = area
+        businesses = [b for b in area.businesses if b["distance_m"] <= job.radius_m]
+        buildings = [osm.public_building(b) for b in area.buildings if b["distance_m"] <= fetch_radius]
+        cameras = [c for c in area.cameras if c["distance_m"] <= fetch_radius]
+        for cam in cameras:
+            b = next((x for x in area.buildings if x["id"] == cam["building_id"]), None) if cam["building_id"] else None
+            cam["address_text"] = osm.format_address(b["address"]) if b else ""
+        job.set(businesses=businesses, buildings=buildings, osm_cameras=cameras)
+        job.log("map", f"{area.source}: {len(businesses)} businesses within {int(job.radius_m)} m, "
+                       f"{len(buildings)} building footprints, {len(cameras)} cameras already mapped in OpenStreetMap")
+        job.stage("map", "done")
+    except net.FetchError as exc:
+        job.log("map", str(exc), "error")
+        job.stage("map", "error")
+        job.stage("addresses", "skipped")
+        job.area_ready.set()
+        return
+    except Exception as exc:  # keep the other strands alive whatever happens here
+        job.log("map", f"Map strand failed: {exc}", "error")
+        traceback.print_exc()
+        job.stage("map", "error")
+        job.stage("addresses", "skipped")
+        job.area_ready.set()
+        return
+    job.area_ready.set()
+
+    job.stage("addresses", "running")
+    todo = [b for b in businesses if not b["address_complete"]]
+    if todo:
+        job.log("addresses", f"Completing {len(todo)} business addresses by reverse geocoding")
+    for b in todo:
+        try:
+            addr, source = _complete_address(job, b["lat"], b["lon"], b["address"], b["address_source"])
+        except Exception:
+            continue
+        with job.lock:
+            b["address"] = addr
+            b["address_text"] = osm.format_address(addr)
+            b["address_complete"] = osm.address_complete(addr)
+            b["address_source"] = source
+            job.version += 1
+    done = sum(1 for b in businesses if b["address_complete"])
+    job.log("addresses", f"{done} of {len(businesses)} businesses have a complete mailing address")
+    job.stage("addresses", "done")
+
+
+# --------------------------------------------------------------------------- strand 2: public cameras
+
+def _strand_public(job: Job) -> None:
+    try:
+        with job.lock:
+            state = job.result["site"].get("state", "")
+        found = dot.nearby(job.lat, job.lon, PUBLIC_RADIUS_M, log=lambda m: job.log("public", m, "warn"), state=state)
+        with job.lock:
+            job.result["public_cameras"] = found["cameras"]
+            job.result["public_coverage"].update({"checked": found["checked"], "failed": found["failed"]})
+            job.version += 1
+        if found["checked"]:
+            job.log("public", f"{', '.join(found['checked'])}: {len(found['cameras'])} public traffic cameras "
+                              f"within {int(PUBLIC_RADIUS_M)} m")
+        elif not found["failed"]:
+            msg = (f"No public traffic-camera feed is integrated for {state or 'this location'} yet "
+                   f"(covered: {', '.join(dot.COVERED_STATES)}).")
+            job.log("public", msg, "warn")
+            job.note(msg)
+        job.stage("public", "done" if not found["failed"] or found["checked"] else "error")
+    except Exception as exc:
+        job.log("public", f"Public camera lookup failed: {exc}", "error")
+        traceback.print_exc()
+        job.stage("public", "error")
+
+
+# --------------------------------------------------------------------------- strand 3: imagery + vision
+
+def _norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
+
+
+def locate(det: dict, frame: dict, img_w: int, area: Optional[osm.Area]) -> dict:
+    """Trace a camera seen in a photo to a building.
+
+    The pixel column gives a compass bearing from where the photo was taken.
+    A ray on that bearing is intersected with the building footprints; the
+    first wall it meets is the mounting building. Because headings in photo
+    metadata are a few degrees off, neighbouring bearings are tried too and any
+    signage or house number read next to the camera is used to pick between
+    candidates.
+    """
+    x1, _, x2, _ = det["box"]
+    bearing = imagery.pixel_bearing(frame, ((x1 + x2) / 2.0) / float(img_w))
+    out = {"bearing": round(bearing, 1), "building": None, "range_m": None, "method": "", "ambiguous": False,
+           "point": destination(frame["lat"], frame["lon"], bearing, 18.0)}
+    if area is None or not area.buildings:
+        out["method"] = "bearing only (no building footprints here)"
+        return out
+
+    ox, oy = area.frame.to_xy(frame["lat"], frame["lon"])
+    candidates: list[tuple[float, float, dict]] = []  # (offset, range, building)
+    for offset in RAY_OFFSETS:
+        best = None
+        for b in area.buildings:
+            if point_in_polygon(ox, oy, b["xy"]):
+                continue
+            t = ray_hit_polygon(ox, oy, bearing + offset, b["xy"], MAX_CAMERA_RANGE_M)
+            if t is not None and (best is None or t < best[0]):
+                best = (t, b)
+        if best:
+            candidates.append((offset, best[0], best[1]))
+
+    chosen = None
+    text = _norm(det.get("visible_text", "") + " " + det.get("premises_description", ""))
+    if candidates and text:
+        for offset, rng, b in candidates:
+            names = [b.get("name", "")] + [biz["name"] for biz in area.businesses if biz.get("building_id") == b["id"]]
+            if any(len(_norm(n)) >= 4 and _norm(n) in text for n in names):
+                chosen, out["method"] = (offset, rng, b), "signage read in the photo matches a business in this building"
+                break
+            number = b["address"].get("number")
+            if number and re.search(rf"(?<!\d){re.escape(number)}(?!\d)", det.get("visible_text", "")):
+                chosen, out["method"] = (offset, rng, b), "house number read in the photo matches this building"
+                break
+    if chosen is None and candidates:
+        chosen = min(candidates, key=lambda c: (abs(c[0]), c[1]))
+        out["method"] = "line of sight from the photo position to the first building wall"
+        near = {c[2]["id"] for c in candidates if abs(c[0]) <= 8.0}
+        out["ambiguous"] = len(near) > 1
+
+    if chosen is None:
+        # No wall on the line of sight: take the building closest to the ray.
+        best = None
+        for b in area.buildings:
+            cx, cy = area.frame.to_xy(*b["centroid"])
+            along, across = lateral_offset(ox, oy, bearing, cx, cy)
+            if 0 < along <= MAX_CAMERA_RANGE_M and across <= 15.0 and (best is None or across < best[0]):
+                best = (across, along, b)
+        if best:
+            chosen = (0.0, best[1], best[2])
+            out["method"] = "nearest building to the line of sight"
+            out["ambiguous"] = True
+
+    if chosen:
+        offset, rng, b = chosen
+        out["building"] = b
+        out["range_m"] = round(rng, 1)
+        out["point"] = destination(frame["lat"], frame["lon"], bearing + offset, rng)
+    else:
+        out["method"] = "bearing only (no building on the line of sight)"
+    return out
+
+
+def _premises_address(job: Job, loc: dict) -> tuple[dict, str]:
+    """Mailing address for the building a camera is on (cached per building)."""
+    area = job.area
+    b = loc["building"]
+    key = b["id"] if b else "pt:%.5f,%.5f" % loc["point"]
+    with job.lock:
+        if key in job._addr_cache:
+            c = job._addr_cache[key]
+            return dict(c["address"]), c["source"]
+    addr, source = dict(geocode.EMPTY), ""
+    lat, lon = loc["point"]
+    if b and area:
+        addr = dict(b["address"])
+        if addr["number"] and addr["street"]:
+            source = "OpenStreetMap building"
+        else:
+            biz = next((x for x in area.businesses if x.get("building_id") == b["id"]
+                        and x["address"].get("number") and x["address"].get("street")), None)
+            if biz:
+                addr, source = osm.merge_address(addr, biz["address"]), f"address of {biz['name']} in this building"
+            else:
+                inside = next((p for p in area.address_points
+                               if point_in_polygon(*area.frame.to_xy(p["lat"], p["lon"]), b["xy"])), None)
+                if inside:
+                    addr, source = osm.merge_address(addr, inside["address"]), "OpenStreetMap address point in this building"
+    addr, source = _complete_address(job, lat, lon, addr, source)
+    with job.lock:
+        job._addr_cache[key] = {"address": addr, "source": source}
+    return dict(addr), source
+
+
+def _process_frame(job: Job, frame: dict) -> list[dict]:
+    """Scan one photo, verify each candidate, trace it to a building, write evidence."""
+    img = vision.load_frame_image(frame)
+    confirmed = []
+    for cand in vision.scan(img):
+        det = vision.verify(img, cand)
+        if det:
+            confirmed.append(det)
+    results = []
+    for det in confirmed:
+        loc = locate(det, frame, img.size[0], job.area)
+        public = det["mounted_on"] == "traffic_signal" or det["camera_type"] in ("traffic", "alpr")
+        address, source = (dict(geocode.EMPTY), "") if public else _premises_address(job, loc)
+        with job.lock:
+            job._evidence_n += 1
+            n = job._evidence_n
+        filename = f"evidence_{n:03d}.jpg"
+        where = osm.format_address(address) or ("street furniture" if public else "address unresolved")
+        caption = (f"{where}  |  {frame['provider'].title()} photo {frame.get('image_id', '')}, taken "
+                   f"{frame.get('captured') or 'date unknown'}  |  camera bearing {loc['bearing']:.0f} deg "
+                   f"({compass(loc['bearing'])}) from {frame['lat']:.5f}, {frame['lon']:.5f}")
+        vision.render_evidence(img, det, caption, job.dir / filename)
+        results.append({"det": det, "loc": loc, "address": address, "address_source": source, "public": public,
+                        "evidence": filename, "frame": frame})
+    return results
+
+
+def _integrate(job: Job, found: list[dict]) -> None:
+    """Fold confirmed cameras into the premises list (List 2)."""
+    area = job.area
+    with job.lock:
+        premises = job.result["premises"]
+        for item in found:
+            det, loc, frame = item["det"], item["loc"], item["frame"]
+            b = loc["building"]
+            cam = {
+                "evidence_url": f"/evidence/{job.id}/{item['evidence']}",
+                "camera_type": det["camera_type"], "mounted_on": det["mounted_on"],
+                "confidence": det["confidence"], "what_i_see": det.get("what_i_see", ""),
+                "premises_description": det.get("premises_description", ""),
+                "visible_text": det.get("visible_text", ""),
+                "bearing": loc["bearing"], "range_m": loc["range_m"],
+                "lat": loc["point"][0], "lon": loc["point"][1],
+                "method": loc["method"], "ambiguous": loc["ambiguous"],
+                "frame": {k: frame.get(k) for k in ("id", "lat", "lon", "captured", "viewer_url", "provider",
+                                                    "attribution", "image_id")},
+            }
+            if item["public"]:
+                job.result["street_cameras"].append(cam)
+                continue
+            key = b["id"] if b else "pt:" + (osm.format_address(item["address"]) or "%.5f,%.5f" % loc["point"])
+            entry = next((p for p in premises if p["key"] == key), None)
+            if entry is None:
+                tenants = [x for x in (area.businesses if area else []) if b and x.get("building_id") == b["id"]]
+                kind = "commercial" if tenants else (
+                    "residential" if b and b.get("kind") in RESIDENTIAL else "unclassified")
+                centre = b["centroid"] if b else list(loc["point"])
+                entry = {
+                    "id": f"P{len(premises) + 1}", "key": key, "building_id": b["id"] if b else "",
+                    "name": (b.get("name") if b else "") or (tenants[0]["name"] if tenants else ""),
+                    "kind": kind, "lat": centre[0], "lon": centre[1],
+                    "distance_m": round(b["distance_m"] if b else haversine_m(job.lat, job.lon, *loc["point"]), 1),
+                    "address": item["address"], "address_text": osm.format_address(item["address"]),
+                    "address_complete": osm.address_complete(item["address"]),
+                    "address_source": item["address_source"],
+                    "tenants": [{"name": x["name"], "phone": x["phone"], "website": x["website"], "email": x["email"]}
+                                for x in tenants],
+                    "cameras": [], "confidence": 0.0, "review": "unreviewed", "flags": [],
+                }
+                premises.append(entry)
+            entry["cameras"].append(cam)
+            entry["cameras"].sort(key=lambda c: -c["confidence"])
+            entry["confidence"] = entry["cameras"][0]["confidence"]
+            flags = set(entry["flags"])
+            if cam["ambiguous"]:
+                flags.add("A neighbouring building is on nearly the same line of sight: confirm which one")
+            if not entry["address_complete"]:
+                flags.add("Address incomplete: needs a manual check before mailing")
+            elif "reverse geocode" in entry["address_source"]:
+                flags.add("House number comes from reverse geocoding: verify before mailing")
+            if det["mounted_on"] == "pole":
+                flags.add("Pole-mounted camera: owner may not be this building")
+            entry["flags"] = sorted(flags)
+        premises.sort(key=lambda p: (-p["confidence"], p["distance_m"]))
+        job.version += 1
+
+
+def _strand_vision(job: Job) -> None:
+    try:
+        frames, note = imagery.find_frames(job.lat, job.lon, job.radius_m + 25.0, job.max_images)
+    except net.FetchError as exc:
+        job.log("imagery", f"Street-level imagery lookup failed: {exc}", "error")
+        job.stage("imagery", "error")
+        job.stage("vision", "skipped")
+        return
+    job.log("imagery", note, "info" if frames else "warn")
+    if not frames:
+        job.note(note)
+        job.stage("imagery", "skipped" if not config.MAPILLARY_TOKEN else "done")
+        job.stage("vision", "skipped")
+        return
+    public_frames = [{"id": f["id"], "lat": f["lat"], "lon": f["lon"], "heading": round(f["heading"], 1),
+                      "fov": round(imagery.frame_fov(f), 1), "captured": f["captured"],
+                      "viewer_url": f["viewer_url"], "provider": f["provider"]} for f in frames]
+    with job.lock:
+        job.result["frames"] = public_frames
+        job.result["progress"]["frames_total"] = len(frames)
+        job.version += 1
+    job.stage("imagery", "done")
+
+    if not config.ANTHROPIC_API_KEY:
+        msg = "Street-level photos were found but camera detection is off (set ANTHROPIC_API_KEY)."
+        job.log("vision", msg, "warn")
+        job.note(msg)
+        job.stage("vision", "skipped")
+        return
+
+    job.stage("vision", "running")
+    job.area_ready.wait(timeout=90)
+    job.log("vision", f"Scanning {len(frames)} street-level views for cameras with {config.VISION_MODEL}")
+    confirmed = 0
+    failures = 0
+    fatal = ""
+    with ThreadPoolExecutor(max_workers=config.VISION_WORKERS) as pool:
+        futures = {pool.submit(_process_frame, job, f): f for f in frames}
+        for fut in as_completed(futures):
+            frame = futures[fut]
+            try:
+                found = fut.result()
+            except vision.VisionError as exc:
+                failures += 1
+                if "key was rejected" in str(exc) and not fatal:
+                    fatal = str(exc)
+                    for other in futures:
+                        other.cancel()
+                elif failures <= 3:
+                    job.log("vision", f"View {frame['id']}: {exc}", "warn")
+                found = []
+            except (net.FetchError, OSError) as exc:
+                failures += 1
+                if failures <= 3:
+                    job.log("vision", f"View {frame['id']}: could not load the photo ({exc})", "warn")
+                found = []
+            except Exception as exc:
+                failures += 1
+                traceback.print_exc()
+                if failures <= 3:
+                    job.log("vision", f"View {frame['id']}: {exc}", "warn")
+                found = []
+            if found:
+                _integrate(job, found)
+                confirmed += len(found)
+                job.log("vision", f"Camera confirmed in view {frame['id']} "
+                                  f"({', '.join(x['det']['camera_type'].replace('_', ' ') for x in found)})")
+            with job.lock:
+                job.result["progress"]["frames_done"] += 1
+                job.version += 1
+    if fatal:
+        job.log("vision", fatal, "error")
+        job.note(fatal)
+        job.stage("vision", "error")
+        return
+    with job.lock:
+        n_premises = len(job.result["premises"])
+    job.log("vision", f"{confirmed} cameras confirmed across {n_premises} premises"
+                      + (f"; {failures} views could not be analysed" if failures else ""))
+    job.stage("vision", "done" if failures < len(frames) else "error")
+
+
+# --------------------------------------------------------------------------- run
+
+def _run(job: Job) -> None:
+    job.log("sweep", f"Sweep started at {job.lat:.6f}, {job.lon:.6f} (radius {int(job.radius_m)} m)")
+    threads = [threading.Thread(target=fn, args=(job,), daemon=True) for fn in (_strand_map, _strand_vision)]
+    for t in threads:
+        t.start()
+    try:
+        _site_context(job)  # the public strand needs the state to pick the right agencies
+    except Exception:
+        traceback.print_exc()
+    threads.append(threading.Thread(target=_strand_public, args=(job,), daemon=True))
+    threads[-1].start()
+    for t in threads:
+        t.join()
+    with job.lock:
+        job.finished = time.time()
+        r = job.result
+        job.status = "done"
+        job.events.append({
+            "t": round(job.finished - job.started, 1), "stage": "sweep", "level": "done",
+            "message": (f"Done in {job.finished - job.started:.0f}s: {len(r['businesses'])} businesses, "
+                        f"{len(r['premises'])} premises with a visible camera, "
+                        f"{len(r['public_cameras'])} public traffic cameras"),
+        })
+        job.version += 1
+    save_case(job)
+
+
+def save_case(job: Job) -> None:
+    try:
+        job.dir.mkdir(parents=True, exist_ok=True)
+        (job.dir / "case.json").write_text(job.snapshot(), encoding="utf-8")
+    except OSError:
+        traceback.print_exc()
+
+
+def start(lat: float, lon: float, radius_m: float = 100.0, max_images: int = 24) -> Job:
+    job = Job(lat, lon, radius_m, max_images)
+    with _jobs_lock:
+        JOBS[job.id] = job
+    threading.Thread(target=_run, args=(job,), daemon=True).start()
+    return job
+
+
+def get(job_id: str) -> Optional[Job]:
+    with _jobs_lock:
+        return JOBS.get(job_id)
+
+
+def set_review(job_id: str, premises_id: str, review: str) -> bool:
+    """Record a reviewer's verdict on a premises (confirmed / rejected / unreviewed)."""
+    if review not in ("confirmed", "rejected", "unreviewed"):
+        return False
+    job = get(job_id)
+    if job:
+        with job.lock:
+            entry = next((p for p in job.result["premises"] if p["id"] == premises_id), None)
+            if not entry:
+                return False
+            entry["review"] = review
+            job.version += 1
+        if job.status != "running":
+            save_case(job)
+        return True
+    path = config.CASES_DIR / job_id / "case.json"
+    if not path.is_file():
+        return False
+    data = json.loads(path.read_text(encoding="utf-8"))
+    entry = next((p for p in data["result"]["premises"] if p["id"] == premises_id), None)
+    if not entry:
+        return False
+    entry["review"] = review
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return True
+
+
+def list_cases() -> list[dict]:
+    out = []
+    for path in sorted(config.CASES_DIR.glob("*/case.json"), reverse=True):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        r = data.get("result", {})
+        out.append({"id": data.get("id", path.parent.name), "site": r.get("site", {}),
+                    "businesses": len(r.get("businesses", [])), "premises": len(r.get("premises", [])),
+                    "public_cameras": len(r.get("public_cameras", []))})
+    return out[:40]
