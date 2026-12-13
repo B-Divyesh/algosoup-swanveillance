@@ -47,6 +47,7 @@ class Job:
         self.area_ready = threading.Event()
         self._addr_cache: dict[str, dict] = {}
         self._evidence_n = 0
+        self._frame_ix: dict[str, dict] = {}
         self.finished = 0.0
         self.result: dict = {
             "site": {"lat": lat, "lon": lon, "radius_m": radius_m, "label": "", "city": "", "state": "", "postcode": ""},
@@ -83,6 +84,14 @@ class Job:
             if text not in self.result["notes"]:
                 self.result["notes"].append(text)
             self.version += 1
+
+    def frame_state(self, frame_id: str, state: str) -> None:
+        """pending -> scanning -> clear | hit | error, shown live in the console."""
+        with self.lock:
+            entry = self._frame_ix.get(frame_id)
+            if entry is not None:
+                entry["state"] = state
+                self.version += 1
 
     def snapshot(self) -> str:
         with self.lock:
@@ -397,6 +406,7 @@ def _premises_address(job: Job, loc: dict) -> tuple[dict, str, Optional[dict]]:
 
 def _process_frame(job: Job, frame: dict) -> list[dict]:
     """Scan one photo, verify each candidate, trace it to a building, write evidence."""
+    job.frame_state(frame["id"], "scanning")
     img = vision.load_frame_image(frame)
     confirmed = []
     for cand in vision.scan(img):
@@ -418,7 +428,7 @@ def _process_frame(job: Job, frame: dict) -> list[dict]:
                    f"({compass(loc['bearing'])}) from {frame['lat']:.5f}, {frame['lon']:.5f}")
         vision.render_evidence(img, det, caption, job.dir / filename)
         results.append({"det": det, "loc": loc, "address": address, "address_source": source, "public": public,
-                        "evidence": filename, "frame": frame, "parcel": parcel})
+                        "evidence": filename, "frame": frame, "parcel": parcel, "image_size": list(img.size)})
     return results
 
 
@@ -437,6 +447,7 @@ def _integrate(job: Job, found: list[dict]) -> None:
                 "premises_description": det.get("premises_description", ""),
                 "visible_text": det.get("visible_text", ""),
                 "bearing": loc["bearing"], "range_m": loc["range_m"],
+                "box": list(det["box"]), "image_size": item.get("image_size"),
                 "lat": loc["point"][0], "lon": loc["point"][1],
                 "method": loc["method"], "ambiguous": loc["ambiguous"],
                 "frame": {k: frame.get(k) for k in ("id", "lat", "lon", "captured", "viewer_url", "provider",
@@ -482,6 +493,10 @@ def _integrate(job: Job, found: list[dict]) -> None:
             year = (frame.get("captured") or "")[:4]
             if year.isdigit() and int(year) <= time.gmtime().tm_year - 3:
                 flags.add(f"Photo is from {year}: confirm the camera is still there")
+            if entry["confidence"] < 0.75:
+                flags.add("Low-confidence sighting: look at the photo before relying on it")
+            else:
+                flags.discard("Low-confidence sighting: look at the photo before relying on it")
             if det["mounted_on"] == "pole":
                 flags.add("Pole-mounted camera: owner may not be this building")
             entry["flags"] = sorted(flags)
@@ -491,7 +506,7 @@ def _integrate(job: Job, found: list[dict]) -> None:
 
 def _strand_vision(job: Job) -> None:
     try:
-        frames, note = imagery.find_frames(job.lat, job.lon, job.radius_m + 25.0, job.max_images)
+        frames, note = imagery.find_frames(job.lat, job.lon, job.radius_m + 10.0, job.max_images)
     except net.FetchError as exc:
         job.log("imagery", f"Street-level imagery lookup failed: {exc}", "error")
         job.stage("imagery", "error")
@@ -505,8 +520,10 @@ def _strand_vision(job: Job) -> None:
         return
     public_frames = [{"id": f["id"], "lat": f["lat"], "lon": f["lon"], "heading": round(f["heading"], 1),
                       "fov": round(imagery.frame_fov(f), 1), "captured": f["captured"],
-                      "viewer_url": f["viewer_url"], "provider": f["provider"]} for f in frames]
+                      "viewer_url": f["viewer_url"], "provider": f["provider"], "thumb": f.get("thumb", ""),
+                      "state": "pending"} for f in frames]
     with job.lock:
+        job._frame_ix = {f["id"]: f for f in public_frames}
         job.result["frames"] = public_frames
         job.result["progress"]["frames_total"] = len(frames)
         job.version += 1
@@ -551,6 +568,7 @@ def _strand_vision(job: Job) -> None:
                 if failures <= 3:
                     job.log("vision", f"View {frame['id']}: {exc}", "warn")
                 found = []
+            job.frame_state(frame["id"], "hit" if found else ("error" if fut.cancelled() or fut.exception() else "clear"))
             if found:
                 _integrate(job, found)
                 confirmed += len(found)

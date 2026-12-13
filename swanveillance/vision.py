@@ -382,8 +382,13 @@ def render_evidence(img: Image.Image, det: dict, caption: str, path: Path) -> No
     line = max(3, w // 500)
     draw.rectangle(frame_box, outline=AMBER, width=line)
 
-    # zoomed inset, placed in the bottom corner away from the camera
-    left, top, right, bottom = det.get("zoom_region") or zoom_region(det["box"], w, h)
+    # zoomed inset, placed in the bottom corner away from the camera. Tighter than the
+    # region used for verification, so that a small camera fills enough of it to be seen.
+    side = int(min(w, h, max(4.5 * max(x2 - x1, y2 - y1), 120)))
+    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    left = int(max(0, min(w - side, cx - side / 2.0)))
+    top = int(max(0, min(h - side, cy - side / 2.0)))
+    right, bottom = left + side, top + side
     inset_side = int(min(w, h) * 0.42)
     inset = img.crop((left, top, right, bottom)).resize((inset_side, inset_side), Image.LANCZOS)
     idraw = ImageDraw.Draw(inset)

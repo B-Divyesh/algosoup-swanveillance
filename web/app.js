@@ -12,6 +12,7 @@
     } catch (e) { return ''; }
   };
   const fmtM = (m) => (m == null ? '' : `${Math.round(m)} m`);
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : (many || `${one}s`)}`;
   const pct = (c) => `${Math.round((c || 0) * 100)}%`;
   const params = new URLSearchParams(location.search);
 
@@ -52,7 +53,7 @@
   const state = {
     id: null, version: 0, data: null, status: 'idle', tab: 'businesses', sel: null, config: {},
     feedCount: 0, orbit: true, three: true, sat: false, picking: false, userMoved: false, evIndex: 0,
-    pollTimer: null, mapReady: false, counters: {},
+    pollTimer: null, mapReady: false, counters: {}, items: [], crash: null, seenCams: new Set(),
   };
 
   // ------------------------------------------------------------------ geodesy
@@ -105,13 +106,32 @@
     if (map.getLayer('building')) map.setPaintProperty('building', 'fill-opacity', 0.25);
     map.addSource('sat', { type: 'raster', tileSize: 256, maxzoom: 19, tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'], attribution: 'Imagery © Esri and its data providers' });
     map.addLayer({ id: 'sat', type: 'raster', source: 'sat', layout: { visibility: state.sat ? 'visible' : 'none' }, paint: { 'raster-saturation': -0.45, 'raster-brightness-max': 0.72 } });
-    for (const id of ['ring', 'beam', 'pulse', 'buildings', 'cone', 'rays', 'frames', 'tracers']) {
+    for (const id of ['ring', 'scope', 'beam', 'pulse', 'buildings', 'cone', 'rays', 'frames', 'tracers', 'bases', 'stems', 'pillar']) {
       map.addSource(id, { type: 'geojson', data: EMPTY });
     }
+    // Ground plane first, then everything extruded, so 3D shapes sit in front of what is on the ground.
     map.addLayer({ id: 'beam', type: 'fill', source: 'beam', paint: { 'fill-color': '#35e1d0', 'fill-opacity': ['get', 'o'] } });
     map.addLayer({ id: 'ring-fill', type: 'fill', source: 'ring', paint: { 'fill-color': '#35e1d0', 'fill-opacity': 0.035 } });
+    map.addLayer({ id: 'scope', type: 'line', source: 'scope', paint: { 'line-color': '#35e1d0', 'line-width': ['get', 'w'], 'line-opacity': ['get', 'o'] } });
     map.addLayer({ id: 'ring', type: 'line', source: 'ring', paint: { 'line-color': '#35e1d0', 'line-width': 1.4, 'line-opacity': 0.8, 'line-dasharray': [3, 2] } });
     map.addLayer({ id: 'pulse', type: 'line', source: 'pulse', paint: { 'line-color': '#ff4d5e', 'line-width': 1.6, 'line-opacity': ['get', 'o'] } });
+    map.addLayer({ id: 'cone', type: 'fill', source: 'cone', paint: { 'fill-color': ['get', 'c'], 'fill-opacity': ['get', 'o'] } });
+    map.addLayer({
+      id: 'bld-line', type: 'line', source: 'buildings',
+      paint: { 'line-color': ['match', ['get', 'role'], 'premises', '#f5a623', 'selected', '#ffd27a', 'tenant', '#35e1d0', '#2b3a52'], 'line-width': ['match', ['get', 'role'], 'premises', 1.6, 'selected', 2.2, 0.7], 'line-opacity': 0.9 },
+    });
+    map.addLayer({ id: 'rays', type: 'line', source: 'rays', paint: { 'line-color': '#f5a623', 'line-width': ['case', ['get', 'sel'], 2, 1], 'line-opacity': ['case', ['get', 'sel'], 0.95, 0.4], 'line-dasharray': [2, 2] } });
+    map.addLayer({
+      id: 'frames', type: 'circle', source: 'frames',
+      paint: {
+        'circle-pitch-alignment': 'map',
+        'circle-radius': ['match', ['get', 's'], 'scanning', 5.5, 'hit', 4.5, 3],
+        'circle-color': ['match', ['get', 's'], 'scanning', '#ffffff', 'hit', '#f5a623', 'clear', '#3b4860', 'error', '#ff4d5e', '#8492a8'],
+        'circle-opacity': 0.9, 'circle-stroke-color': '#04060a', 'circle-stroke-width': 1,
+      },
+    });
+    map.addLayer({ id: 'bases', type: 'circle', source: 'bases', paint: { 'circle-pitch-alignment': 'map', 'circle-radius': ['get', 'r'], 'circle-color': ['get', 'c'], 'circle-opacity': 0.85, 'circle-stroke-color': '#04060a', 'circle-stroke-width': 1 } });
+    map.addLayer({ id: 'tracers', type: 'circle', source: 'tracers', paint: { 'circle-radius': 3.6, 'circle-color': '#ffd27a', 'circle-blur': 0.35, 'circle-opacity': ['get', 'o'] } });
     map.addLayer({
       id: 'bld-3d', type: 'fill-extrusion', source: 'buildings',
       paint: {
@@ -119,14 +139,8 @@
         'fill-extrusion-height': ['get', 'h'], 'fill-extrusion-base': 0, 'fill-extrusion-opacity': state.sat ? 0.55 : 0.8,
       },
     });
-    map.addLayer({
-      id: 'bld-line', type: 'line', source: 'buildings',
-      paint: { 'line-color': ['match', ['get', 'role'], 'premises', '#f5a623', 'selected', '#ffd27a', 'tenant', '#35e1d0', '#2b3a52'], 'line-width': ['match', ['get', 'role'], 'premises', 1.6, 'selected', 2.2, 0.7], 'line-opacity': 0.9 },
-    });
-    map.addLayer({ id: 'cone', type: 'fill', source: 'cone', paint: { 'fill-color': '#f5a623', 'fill-opacity': 0.12 } });
-    map.addLayer({ id: 'rays', type: 'line', source: 'rays', paint: { 'line-color': '#f5a623', 'line-width': ['case', ['get', 'sel'], 2, 1], 'line-opacity': ['case', ['get', 'sel'], 0.95, 0.4], 'line-dasharray': [2, 2] } });
-    map.addLayer({ id: 'frames', type: 'circle', source: 'frames', paint: { 'circle-radius': 2.6, 'circle-color': '#7f8ea6', 'circle-opacity': 0.75, 'circle-stroke-color': '#04060a', 'circle-stroke-width': 1 } });
-    map.addLayer({ id: 'tracers', type: 'circle', source: 'tracers', paint: { 'circle-radius': 3.6, 'circle-color': '#ffd27a', 'circle-blur': 0.35, 'circle-opacity': ['get', 'o'] } });
+    map.addLayer({ id: 'stems', type: 'fill-extrusion', source: 'stems', paint: { 'fill-extrusion-color': ['get', 'c'], 'fill-extrusion-height': ['get', 'h'], 'fill-extrusion-base': 0, 'fill-extrusion-opacity': 0.9 } });
+    map.addLayer({ id: 'pillar', type: 'fill-extrusion', source: 'pillar', paint: { 'fill-extrusion-color': '#ff4d5e', 'fill-extrusion-height': ['get', 'h'], 'fill-extrusion-base': 0, 'fill-extrusion-opacity': 0.4 } });
     state.mapReady = true;
     renderMap();
     if (!ticking) { ticking = true; requestAnimationFrame(tick); }
@@ -140,9 +154,6 @@
   if (params.has('hold')) { // dev aid: report what the GL canvas is doing
     setTimeout(() => {
       const c = map.getCanvas();
-      let px = 'n/a';
-      try { const gl = c.getContext('webgl2') || c.getContext('webgl'); const b = new Uint8Array(4); gl.readPixels(c.width >> 1, c.height >> 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, b); px = Array.from(b).join(','); } catch (e) { px = `err ${e.message}`; }
-      $('hud-readout').textContent = `DEV ready:${state.mapReady} tiles:${map.areTilesLoaded()} zoom:${map.getZoom().toFixed(1)} px:${px}`;
       // Headless Firefox leaves WebGL out of its screenshot, so mirror the canvas into an <img>.
       const mirror = () => { try { let im = document.getElementById('gl-mirror'); if (!im) { im = document.createElement('img'); im.id = 'gl-mirror'; im.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none'; c.parentNode.insertBefore(im, c.nextSibling); } map.triggerRepaint(); map.once('render', () => { im.src = c.toDataURL('image/jpeg', 0.9); }); } catch (e) { /* dev only */ } };
       mirror(); setInterval(mirror, 700);
@@ -168,67 +179,152 @@
     placeCrash(e.lngLat.lat, e.lngLat.lng);
   });
 
-  // DOM markers, keyed so re-renders only add and remove what changed.
-  const markers = new Map();
-  let crashMarker = null;
-  function placeCrash(lat, lon) {
-    if (!crashMarker) {
-      const el = document.createElement('div');
-      el.className = 'mk mk-crash';
-      el.innerHTML = '<b></b><i></i>';
-      crashMarker = new maplibregl.Marker({ element: el }).setLngLat([lon, lat]).addTo(map);
-    } else crashMarker.setLngLat([lon, lat]);
+  // ------------------------------------------------------------------ beacons
+  // Every marker is a "beacon": a thin extruded stem drawn in the 3D scene, plus a head
+  // (a small DOM element) that is re-projected from lon/lat/height on every rendered frame.
+  // That keeps heads glued to rooftops and stems while the camera orbits, with no
+  // whole-pixel snapping.
+  const overlay = document.createElement('div');
+  overlay.id = 'beacons';
+  map.getContainer().appendChild(overlay);
+  const beacons = new Map();
+  const COLORS = { business: '#35e1d0', lead: '#35e1d0', public: '#a594ff', premises: '#f5a623', street: '#a594ff' };
+
+  function project3d(lon, lat, h) {
+    const t = map.transform;
+    const m = t && t.pixelMatrix;
+    if (!m || !t.worldSize) { const p = map.project([lon, lat]); return [p.x, p.y, 1, 1]; }
+    const c = maplibregl.MercatorCoordinate.fromLngLat([lon, lat]);
+    const x = c.x * t.worldSize, y = c.y * t.worldSize;
+    const w = m[3] * x + m[7] * y + m[11] * h + m[15];
+    return [(m[0] * x + m[4] * y + m[8] * h + m[12]) / w, (m[1] * x + m[5] * y + m[9] * h + m[13]) / w, w, t.cameraToCenterDistance || w];
   }
-  function syncMarkers(items) {
+
+  function positionHeads() {
+    if (!beacons.size) return;
+    const box = map.getContainer();
+    const W = box.clientWidth, H = box.clientHeight;
+    for (const b of beacons.values()) {
+      const [x, y, w, c2c] = project3d(b.lon, b.lat, b.h);
+      const visible = w > 0 && x > -60 && y > -60 && x < W + 60 && y < H + 60;
+      if (!visible) { if (b.visible !== false) { b.el.style.display = 'none'; b.visible = false; } continue; }
+      if (b.visible === false) b.el.style.display = '';
+      b.visible = true; b.x = x; b.y = y;
+      const s = Math.max(0.62, Math.min(1.3, Math.sqrt(c2c / w))); // nearer heads read slightly larger
+      b.el.style.transform = `translate3d(${x.toFixed(1)}px,${y.toFixed(1)}px,0) scale(${s.toFixed(3)})`;
+      b.el.style.zIndex = String(Math.min(9e6, Math.round(1e7 / w)) + (b.sel ? 1e7 : 0));
+    }
+  }
+  map.on('render', positionHeads);
+
+  function syncBeacons(items) {
     const seen = new Set();
     let fresh = 0;
     for (const it of items) {
       seen.add(it.key);
-      let m = markers.get(it.key);
-      if (!m) {
+      let b = beacons.get(it.key);
+      if (!b) {
         const el = document.createElement('div');
         const g = document.createElement('span');
         g.className = 'g';
-        if (it.text) g.textContent = it.text;
+        if (it.type === 'crash') { g.appendChild(document.createElement('b')); g.appendChild(document.createElement('i')); }
+        g.style.animationDelay = `${Math.min(fresh++, 40) * 28}ms`;
         el.appendChild(g);
-        el.style.animationDelay = `${Math.min(fresh++, 30) * 35}ms`;
-        el.addEventListener('click', (ev) => { ev.stopPropagation(); select(it.type, it.id, true); });
-        const marker = new maplibregl.Marker({ element: el, anchor: it.anchor || 'center' }).setLngLat([it.lon, it.lat]).addTo(map);
-        m = { marker, el };
-        markers.set(it.key, m);
+        el.dataset.key = it.key;
+        overlay.appendChild(el);
+        b = { el, g };
+        beacons.set(it.key, b);
       }
-      const cls = `mk ${it.cls}${state.sel && state.sel.type === it.type && state.sel.id === it.id ? ' sel' : ''}`;
-      if (m.el.className !== cls) m.el.className = cls;
-      if (m.el.title !== it.title) m.el.title = it.title;
+      b.type = it.type; b.id = it.id; b.lon = it.lon; b.lat = it.lat; b.h = it.h || 0;
+      b.title = it.title || ''; b.sub = it.sub || '';
+      b.sel = !!(state.sel && state.sel.type === it.type && state.sel.id === it.id);
+      if (it.text != null && it.type !== 'crash' && b.g.textContent !== it.text) b.g.textContent = it.text;
+      const cls = `bk ${it.cls}${b.sel ? ' sel' : ''}`;
+      if (b.el.className !== cls) b.el.className = cls;
     }
-    for (const [k, m] of markers) if (!seen.has(k)) { m.marker.remove(); markers.delete(k); }
+    for (const [k, b] of beacons) if (!seen.has(k)) { b.el.remove(); beacons.delete(k); }
+    positionHeads();
+  }
+  function refreshBeacons() {
+    const items = state.items.slice();
+    if (state.crash) items.push({ key: 'crash', type: 'crash', id: 'crash', lat: state.crash.lat, lon: state.crash.lon, h: 0, cls: 'mk-crash' });
+    syncBeacons(items);
+  }
+  function placeCrash(lat, lon) {
+    state.crash = { lat, lon };
+    refreshBeacons();
+  }
+
+  const tip = $('tip');
+  overlay.addEventListener('click', (ev) => {
+    const el = ev.target.closest('.bk');
+    const b = el && beacons.get(el.dataset.key);
+    if (!b || b.type === 'crash' || b.type === 'label') return;
+    ev.stopPropagation();
+    tip.hidden = true;
+    select(b.type, b.id, true);
+  });
+  overlay.addEventListener('mouseover', (ev) => {
+    const el = ev.target.closest('.bk');
+    const b = el && beacons.get(el.dataset.key);
+    if (!b || !b.title) return;
+    tip.firstElementChild.textContent = b.title;
+    tip.lastElementChild.textContent = b.sub;
+    tip.style.left = `${b.x}px`; tip.style.top = `${b.y}px`;
+    tip.hidden = false;
+  });
+  overlay.addEventListener('mouseout', (ev) => { if (ev.target.closest('.bk')) tip.hidden = true; });
+
+  const square = (lat, lon, half) => { const k = half * Math.SQRT2; const p = [45, 135, 225, 315].map((a) => dest(lat, lon, a, k)); p.push(p[0]); return p; };
+
+  // Radar scope furniture on the ground: quarter rings, bearing ticks every 10 degrees, cross hairs.
+  function scopeFeatures(lat, lon, r) {
+    const out = [];
+    for (const k of [0.25, 0.5, 0.75]) out.push(feat('LineString', circle(lat, lon, r * k, 72), { o: 0.16, w: 0.6 }));
+    for (let a = 0; a < 360; a += 10) {
+      const major = a % 30 === 0;
+      out.push(feat('LineString', [dest(lat, lon, a, r), dest(lat, lon, a, r * (major ? 1.07 : 1.035))], { o: major ? 0.75 : 0.4, w: major ? 1.2 : 0.8 }));
+    }
+    out.push(feat('LineString', [dest(lat, lon, 0, r), dest(lat, lon, 180, r)], { o: 0.1, w: 0.6 }));
+    out.push(feat('LineString', [dest(lat, lon, 90, r), dest(lat, lon, 270, r)], { o: 0.1, w: 0.6 }));
+    return out;
   }
 
   function selectedPremises() {
     if (!state.data || !state.sel || state.sel.type !== 'premises') return null;
     return state.data.premises.find((p) => p.id === state.sel.id) || null;
   }
+  // Premises with a confirmed camera, by building: links List 1 to List 2.
+  function cameraBuildings() {
+    const d = state.data;
+    return new Map(d ? d.premises.filter((p) => p.building_id && p.review !== 'rejected').map((p) => [p.building_id, p]) : []);
+  }
 
   function renderMap() {
     if (!state.mapReady) return;
     const d = state.data;
-    if (!d) return;
+    if (!d) { refreshBeacons(); return; }
     const { lat, lon, radius_m: r } = d.site;
-    placeCrash(lat, lon);
+    state.crash = { lat, lon };
+    const done = state.status !== 'running';
     map.getSource('ring').setData(fc([feat('Polygon', [circle(lat, lon, r)])]));
+    map.getSource('scope').setData(fc(scopeFeatures(lat, lon, r)));
+    map.getSource('pillar').setData(fc([feat('Polygon', [square(lat, lon, 0.55)], { h: state.three ? 85 : 0 })]));
 
-    const premisesBuildings = new Map(d.premises.filter((p) => p.building_id && p.review !== 'rejected').map((p) => [p.building_id, p.id]));
+    const camB = cameraBuildings();
     const tenantBuildings = new Set(d.businesses.map((b) => b.building_id).filter(Boolean));
     const selP = selectedPremises();
+    const heights = new Map();
     map.getSource('buildings').setData(fc(d.buildings.map((b) => {
+      heights.set(b.id, b.height_m || 7);
       let role = 'plain';
       if (selP && selP.building_id === b.id) role = 'selected';
-      else if (premisesBuildings.has(b.id)) role = 'premises';
+      else if (camB.has(b.id)) role = 'premises';
       else if (tenantBuildings.has(b.id)) role = 'tenant';
       return feat('Polygon', [b.ring.map(([la, lo]) => [lo, la])], { role, h: state.three ? b.height_m || 7 : 0, id: b.id });
     })));
 
-    map.getSource('frames').setData(fc(d.frames.map((f) => feat('Point', [f.lon, f.lat], { id: f.id }))));
+    map.getSource('frames').setData(fc(d.frames.map((f) => feat('Point', [f.lon, f.lat], { s: f.state || (done ? 'clear' : 'pending') }))));
 
     const rays = [];
     for (const p of d.premises) {
@@ -239,20 +335,41 @@
     }
     map.getSource('rays').setData(fc(rays));
 
+    // View cones: every photo being scanned right now, and the photo behind the selected sighting.
     const cones = [];
+    for (const f of d.frames) {
+      if (f.state === 'scanning') cones.push(feat('Polygon', [sector(f.lat, f.lon, 55, f.heading - f.fov / 2, f.heading + f.fov / 2, 10)], { c: '#35e1d0', o: 0.1 }));
+    }
     if (selP) {
       const cam = selP.cameras[Math.min(state.evIndex, selP.cameras.length - 1)];
       const fr = cam && d.frames.find((f) => f.id === cam.frame.id);
-      if (fr) cones.push(feat('Polygon', [sector(fr.lat, fr.lon, 70, fr.heading - fr.fov / 2, fr.heading + fr.fov / 2, 12)]));
+      if (fr) cones.push(feat('Polygon', [sector(fr.lat, fr.lon, 70, fr.heading - fr.fov / 2, fr.heading + fr.fov / 2, 12)], { c: '#f5a623', o: 0.14 }));
     }
     map.getSource('cone').setData(fc(cones));
 
+    // Head height: just above the roof of the building the thing is in, so it reads in 3D.
+    const top = (bid, above, floor) => (state.three ? Math.max(floor, (heights.get(bid) || 0) + above) : 0);
     const items = [];
-    d.businesses.forEach((b) => items.push({ key: `b:${b.id}`, type: 'business', id: b.id, lat: b.lat, lon: b.lon, cls: `mk-biz${b.address_complete ? '' : ' dimmed'}`, title: `${b.name} · ${fmtM(b.distance_m)}` }));
-    d.osm_cameras.forEach((c) => items.push({ key: `l:${c.id}`, type: 'lead', id: c.id, lat: c.lat, lon: c.lon, cls: 'mk-lead', title: `Mapped ${c.kind} · ${fmtM(c.distance_m)}` }));
-    d.public_cameras.forEach((c) => items.push({ key: `u:${c.id}`, type: 'public', id: c.id, lat: c.lat, lon: c.lon, cls: 'mk-pub', anchor: 'bottom', title: `${c.agency} · ${c.name} · ${fmtM(c.distance_m)}` }));
-    d.premises.forEach((p) => items.push({ key: `p:${p.id}`, type: 'premises', id: p.id, lat: p.cameras[0].lat, lon: p.cameras[0].lon, cls: `mk-prem ${p.review}`, text: p.id.replace('P', ''), title: `${p.address_text || 'Address unresolved'} · ${p.cameras.length} camera view(s)` }));
-    syncMarkers(items);
+    d.businesses.forEach((b) => {
+      const cam = camB.get(b.building_id);
+      items.push({ key: `b:${b.id}`, type: 'business', id: b.id, lat: b.lat, lon: b.lon, h: top(b.building_id, 3, 5), color: cam ? COLORS.premises : COLORS.business,
+        cls: `mk-biz${b.address_complete ? '' : ' dimmed'}${cam ? ' cam' : ''}`, title: b.name, sub: `${b.category} · ${fmtM(b.distance_m)}${cam ? ` · camera ${cam.id} on this building` : ''}` });
+    });
+    d.osm_cameras.forEach((c) => items.push({ key: `l:${c.id}`, type: 'lead', id: c.id, lat: c.lat, lon: c.lon, h: top(c.building_id, 3, 6), color: COLORS.lead, cls: 'mk-lead', title: `Mapped ${c.kind}`, sub: `lead, no photo evidence · ${fmtM(c.distance_m)}` }));
+    d.public_cameras.forEach((c) => items.push({ key: `u:${c.id}`, type: 'public', id: c.id, lat: c.lat, lon: c.lon, h: state.three ? 16 : 0, color: COLORS.public, cls: 'mk-pub', title: c.name, sub: `${c.agency} · ${fmtM(c.distance_m)}` }));
+    d.street_cameras.forEach((c, i) => items.push({ key: `s:${i}`, type: 'street', id: String(i), lat: c.lat, lon: c.lon, h: state.three ? 9 : 0, color: COLORS.street, cls: 'mk-street', title: `${c.camera_type.replace(/_/g, ' ')} camera on street furniture`, sub: `evidence photo · ${pct(c.confidence)}` }));
+    d.premises.forEach((p) => items.push({ key: `p:${p.id}`, type: 'premises', id: p.id, lat: p.cameras[0].lat, lon: p.cameras[0].lon, h: top(p.building_id, 7, 12),
+      color: p.review === 'rejected' ? '#4d586a' : p.review === 'confirmed' ? '#4ade80' : COLORS.premises, cls: `mk-prem ${p.review}`, text: p.id.replace('P', ''),
+      title: p.address_text || 'Address unresolved', sub: `${p.cameras.length} sighting${p.cameras.length > 1 ? 's' : ''} · ${pct(p.confidence)} · ${p.review}` }));
+
+    map.getSource('stems').setData(fc(items.filter((it) => it.h > 0.5).map((it) => feat('Polygon', [square(it.lat, it.lon, it.type === 'premises' ? 0.45 : 0.28)], { c: it.color, h: it.h }))));
+    map.getSource('bases').setData(fc(items.map((it) => feat('Point', [it.lon, it.lat], { c: it.color, r: it.type === 'premises' ? 4.5 : 2.6 }))));
+
+    // Scope labels sit on the ground at the rim.
+    [['N', 0], ['E', 90], ['S', 180], ['W', 270]].forEach(([t, a]) => { const p = dest(lat, lon, a, r * 1.15); items.push({ key: `lbl:${t}`, type: 'label', id: t, lat: p[1], lon: p[0], h: 0, cls: 'lbl', text: t }); });
+    [[0.5, 'dim'], [1, '']].forEach(([k, c]) => { const p = dest(lat, lon, 45, r * k); items.push({ key: `lbl:r${k}`, type: 'label', id: `r${k}`, lat: p[1], lon: p[0], h: 0, cls: `lbl ${c}`, text: `${Math.round(r * k)} M` }); });
+    state.items = items;
+    refreshBeacons();
   }
 
   // Per-frame effects: radar beam, crash pulse, sight-line tracers, slow orbit.
@@ -264,7 +381,7 @@
     lastTs = ts;
     const d = state.data;
     const live = state.status === 'running';
-    if (d && state.mapReady) {
+    if (d && state.mapReady && map.getSource('pulse')) {
       const { lat, lon, radius_m: r } = d.site;
       if (live) {
         const a = (ts / 1000 * 115) % 360, n = 12, step = 5;
@@ -272,11 +389,12 @@
         for (let i = 0; i < n; i++) feats.push(feat('Polygon', [sector(lat, lon, r, a - (i + 1) * step, a - i * step, 3)], { o: 0.36 * (1 - i / n) ** 1.6 }));
         map.getSource('beam').setData(fc(feats));
         beamCleared = false;
-        if (state.orbit && !state.userMoved && !map.isEasing()) map.setBearing(map.getBearing() + dt * 0.0045);
       } else if (!beamCleared) {
         map.getSource('beam').setData(EMPTY);
         beamCleared = true;
       }
+      // Orbit: brisk while a sweep runs, a slow drift afterwards, and never once the user takes the map.
+      if (state.orbit && !state.userMoved && !state.picking && !map.isEasing()) map.setBearing(map.getBearing() + dt * (live ? 0.0045 : 0.0014));
       const ph = (ts / 2200) % 1;
       map.getSource('pulse').setData(fc([feat('LineString', circle(lat, lon, Math.max(2, r * ph), 64), { o: 0.7 * (1 - ph) })]));
 
@@ -395,6 +513,62 @@
     feed.scrollTop = feed.scrollHeight;
   }
 
+  // Film strip of the street photos: lights up as each one is scanned.
+  const FRAME_STATES = new Set(['pending', 'scanning', 'clear', 'hit', 'error']);
+  function renderStrip() {
+    const strip = $('strip');
+    const frames = (state.data && state.data.frames) || [];
+    const done = state.status !== 'running';
+    if (strip.children.length !== frames.length) {
+      strip.innerHTML = '';
+      for (const f of frames) {
+        const a = document.createElement('a');
+        const u = safeUrl(f.viewer_url);
+        if (u) { a.href = u; a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+        a.title = `Street photo${f.captured ? `, taken ${f.captured}` : ''}`;
+        const t = safeUrl(f.thumb);
+        if (t) {
+          const im = document.createElement('img');
+          im.alt = ''; im.loading = 'lazy'; im.referrerPolicy = 'no-referrer';
+          im.onerror = () => im.remove();
+          im.src = t;
+          a.appendChild(im);
+        }
+        strip.appendChild(a);
+      }
+    }
+    frames.forEach((f, i) => {
+      const st = FRAME_STATES.has(f.state) ? f.state : (done ? 'clear' : 'pending');
+      const cls = `ph s-${st}`;
+      if (strip.children[i].className !== cls) strip.children[i].className = cls;
+    });
+  }
+
+  // Kill-feed: a card slides in each time a camera is confirmed during a live sweep.
+  function toast(tone, title, line, sub, img, onClick) {
+    const box = $('toasts');
+    const el = document.createElement('div');
+    el.className = `toast ${tone}`;
+    const im = document.createElement('img'); im.alt = ''; im.src = safeUrl(img);
+    const txt = document.createElement('div');
+    const b = document.createElement('b'); b.textContent = title;
+    const sp = document.createElement('span'); sp.textContent = line;
+    const sm = document.createElement('small'); sm.textContent = sub;
+    txt.append(b, sp, sm); el.append(im, txt);
+    const close = () => { el.classList.add('out'); setTimeout(() => el.remove(), 420); };
+    el.addEventListener('click', () => { onClick(); close(); });
+    box.appendChild(el);
+    while (box.children.length > 4) box.firstElementChild.remove();
+    setTimeout(close, 7000);
+  }
+  function announceCameras(d, silent) {
+    const once = (key, make) => { if (state.seenCams.has(key)) return; state.seenCams.add(key); if (!silent) make(); };
+    for (const p of d.premises) {
+      for (const c of p.cameras) once(c.evidence_url, () => toast('', `CAMERA CONFIRMED · ${p.id}`, `${c.camera_type.replace(/_/g, ' ')} · ${pct(c.confidence)}`, p.address_text || 'address pending', c.evidence_url, () => select('premises', p.id, true)));
+    }
+    d.street_cameras.forEach((c, i) => once(c.evidence_url, () => toast('violet', 'STREET CAMERA', `${c.camera_type.replace(/_/g, ' ')} · ${pct(c.confidence)}`, 'on a signal or pole, likely city-owned', c.evidence_url, () => select('street', String(i), true))));
+  }
+
   // ------------------------------------------------------------------ tables
   const link = (url, text) => { const u = safeUrl(url); return u ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : ''; };
   const isSel = (type, id) => state.sel && state.sel.type === type && state.sel.id === id;
@@ -403,14 +577,15 @@
   function renderTable() {
     const d = state.data;
     const wrap = $('tablewrap');
-    if (!d) { wrap.innerHTML = '<div class="empty">Enter a crash coordinate, or press <b>RANDOM SITE</b>, then <b>RUN SWEEP</b>. Results fill in here as they arrive.</div>'; return; }
+    if (!d) { wrap._html = ''; wrap.innerHTML = '<div class="empty">Enter a crash coordinate, or press <b>RANDOM SITE</b>, then <b>RUN SWEEP</b>. Results fill in here as they arrive.</div>'; return; }
     let html = '';
+    const camB = cameraBuildings();
     if (state.tab === 'businesses') {
       if (!d.businesses.length) html = `<div class="empty">${d.stages.map === 'running' ? 'Loading map data…' : d.stages.map === 'error' ? 'Map data could not be loaded. See the live feed.' : `No named businesses are mapped within ${Math.round(d.site.radius_m)} m of this point.`}</div>`;
       else html = `<table><thead><tr><th>#</th><th>BUSINESS</th><th class="num">DIST</th><th>MAILING ADDRESS</th><th>PHONE</th><th>WEBSITE / EMAIL</th></tr></thead><tbody>${d.businesses.map((b, i) => `
         <tr data-type="business" data-id="${esc(b.id)}" class="${isSel('business', b.id) ? 'sel' : ''}" style="animation-delay:${Math.min(i, 20) * 18}ms">
           <td class="num">${i + 1}</td>
-          <td><b>${esc(b.name)}</b><span class="sub">${esc(b.category)}</span></td>
+          <td><b>${esc(b.name)}</b>${camB.has(b.building_id) ? `<span class="chip amber goto" data-goto="${esc(camB.get(b.building_id).id)}" title="A camera on this building is visible in a street photo">CAMERA · ${esc(camB.get(b.building_id).id)}</span>` : ''}<span class="sub">${esc(b.category)}</span></td>
           <td class="num">${fmtM(b.distance_m)}</td>
           <td class="addr">${b.address_text ? esc(b.address_text) : '<span class="warn">not resolved</span>'}${b.address_complete ? '' : '<span class="sub warn">incomplete: check before mailing</span>'}</td>
           <td class="mono">${esc(b.phone) || '<span class="sub">—</span>'}</td>
@@ -455,7 +630,7 @@
           <td>${esc(c.address_text || '—')}</td>
         </tr>`).join('')}</tbody></table>`;
     }
-    wrap.innerHTML = html;
+    if (wrap._html !== html) { wrap.innerHTML = html; wrap._html = html; }
   }
 
   function premisesEmpty(d) {
@@ -479,7 +654,7 @@
   function renderDetail() {
     const d = state.data;
     const el = $('detail');
-    if (!d) { el.innerHTML = introHtml(); return; }
+    if (!d) { el._html = ''; el.innerHTML = introHtml(); return; }
     const sel = state.sel;
     let html = '';
     if (sel && sel.type === 'premises') {
@@ -498,7 +673,8 @@
       const c = d.street_cameras[Number(sel.id)];
       if (c) html = streetHtml(c);
     }
-    el.innerHTML = html || summaryHtml(d);
+    const next = html || summaryHtml(d);
+    if (el._html !== next) { el.innerHTML = next; el._html = next; }
   }
 
   const kv = (rows) => `<dl class="kv">${rows.filter((r) => r && r[1]).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>`;
@@ -514,6 +690,12 @@
       ])}</div>`;
   }
 
+  function photoYears(d) {
+    const years = d.frames.map((f) => (f.captured || '').slice(0, 4)).filter((y) => /^\d{4}$/.test(y)).sort();
+    if (!years.length) return 'dates unknown';
+    return years[0] === years[years.length - 1] ? `in ${years[0]}` : `${years[0]} to ${years[years.length - 1]}`;
+  }
+
   function summaryHtml(d) {
     const live = d.premises.filter((p) => p.review !== 'rejected');
     const complete = d.businesses.filter((b) => b.address_complete).length;
@@ -525,9 +707,16 @@
         <div><b style="color:var(--amber)">${live.length}</b><span>CAMERA PREMISES</span></div>
         <div><b style="color:var(--violet)">${d.public_cameras.length}</b><span>PUBLIC CAMS</span></div>
       </div></div>
-      <div class="pad">${kv([
+      <div class="pad"><div class="kicker">LETTERS TO SEND</div>${kv([
+        ['READY TO MAIL', `<b style="font-size:15px">${complete + live.filter((p) => p.address_complete).length}</b> addresses complete (number, street, city, state, ZIP)`],
+        ['CHECK FIRST', (d.businesses.length - complete) + live.filter((p) => !p.address_complete || p.flags.length).length ? `<span style="color:var(--amber)">${[d.businesses.length - complete ? plural(d.businesses.length - complete, 'business address', 'business addresses') : '', live.filter((p) => !p.address_complete || p.flags.length).length ? plural(live.filter((p) => !p.address_complete || p.flags.length).length, 'camera premises', 'camera premises') : ''].filter(Boolean).join(' and ')} to check by hand</span>` : ''],
+        ['PRIORITY', live.length ? `${live.length} premises ${live.length === 1 ? 'has' : 'have'} a camera a reviewer can see in the photo` : ''],
+        ['AGENCIES', d.public_cameras.length ? `${plural(new Set(d.public_cameras.map((c) => c.agency)).size, 'roads authority', 'roads authorities')} to ask about ${plural(d.public_cameras.length, 'traffic camera')}` : ''],
+      ])}</div>
+      <div class="pad"><div class="kicker">WHAT WAS CHECKED</div>${kv([
         ['ADDRESSES', d.businesses.length ? `${complete} of ${d.businesses.length} businesses have a complete mailing address` : ''],
-        ['EVIDENCE', d.frames.length ? `${d.frames.length} street-level views checked, ${d.premises.reduce((n, p) => n + p.cameras.length, 0)} camera sightings confirmed` : ''],
+        ['PHOTOS', d.frames.length ? `${d.frames.length} street-level views, taken ${photoYears(d)}` : ''],
+        ['EVIDENCE', d.frames.length ? `${plural(d.premises.reduce((n, p) => n + p.cameras.length, 0) + d.street_cameras.length, 'camera sighting')} confirmed (${d.street_cameras.length} on street furniture)` : ''],
         ['LEADS', d.osm_cameras.length ? `${d.osm_cameras.length} cameras already mapped in OpenStreetMap` : ''],
         ['AGENCIES', d.public_coverage.checked.length ? esc(d.public_coverage.checked.join(', ')) : ''],
       ])}</div>
@@ -585,6 +774,7 @@
         ['WEBSITE', link(b.website, hostOf(b.website))],
         ['EMAIL', esc(b.email)],
         ['HOURS', esc(b.opening_hours)],
+        ['CAMERA', cameraBuildings().has(b.building_id) ? `<span style="color:var(--amber)">A camera on this building is visible in a street photo: premises ${esc(cameraBuildings().get(b.building_id).id)} in List 2.</span>` : ''],
         ['CONTACT FROM', esc(b.contact_source)],
         ['LISTED BY', `${esc(b.source || 'OpenStreetMap')} ${link(b.osm_url, 'open entry')}`],
       ])}</div>
@@ -735,6 +925,8 @@
 
   $('tablewrap').addEventListener('click', (e) => {
     if (e.target.closest('a')) return;
+    const go = e.target.closest('[data-goto]');
+    if (go) return select('premises', go.dataset.goto, true);
     const tr = e.target.closest('tr[data-type]');
     if (tr) select(tr.dataset.type, tr.dataset.id);
   });
@@ -806,13 +998,16 @@
   });
 
   // ------------------------------------------------------------------ sweep lifecycle
-  function renderAll() { renderTop(); renderStages(); renderTable(); renderDetail(); renderMap(); }
+  function renderAll() { renderTop(); renderStages(); renderStrip(); renderTable(); renderDetail(); renderMap(); }
 
   function apply(payload) {
+    const live = state.status === 'running' || payload.status === 'running';
     state.id = payload.id;
     state.version = payload.version;
     state.status = payload.status;
     state.data = payload.result;
+    if (!state.data.street_cameras) state.data.street_cameras = [];
+    announceCameras(state.data, !live);
     renderFeed(payload.events || []);
     renderAll();
   }
@@ -840,8 +1035,9 @@
   function resetView() {
     state.sel = null; state.feedCount = 0; state.version = 0; state.userMoved = false; state.evIndex = 0; state.counters = {};
     $('feed').innerHTML = '';
-    for (const [, m] of markers) m.marker.remove();
-    markers.clear();
+    state.items = []; state.seenCams = new Set();
+    $('strip').innerHTML = ''; $('toasts').innerHTML = '';
+    refreshBeacons();
     hideFinder();
   }
 

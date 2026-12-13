@@ -32,7 +32,7 @@ MAPILLARY = "https://graph.mapillary.com"
 KARTAVIEW = "https://api.kartaview.org/2.0/photo/"
 MAPILLARY_FIELDS = (
     "id,geometry,computed_geometry,compass_angle,computed_compass_angle,captured_at,is_pano,"
-    "camera_type,camera_parameters,width,height,thumb_2048_url,thumb_original_url"
+    "camera_type,camera_parameters,width,height,thumb_256_url,thumb_2048_url,thumb_original_url"
 )
 DEFAULT_FOCAL = 0.85  # about a 61 degree horizontal field of view
 
@@ -77,7 +77,7 @@ def _mapillary_tile(box: tuple[float, float, float, float]) -> list[dict]:
         headers={"Authorization": f"OAuth {config.MAPILLARY_TOKEN}"},
         timeout=40,
         ttl=900,  # signed image URLs expire, so keep this short
-        cache_key=f"mapillary-tile:{w:.5f},{s:.5f},{e:.5f},{n:.5f}",
+        cache_key=f"mapillary-tile-v2:{w:.5f},{s:.5f},{e:.5f},{n:.5f}",  # bump when MAPILLARY_FIELDS changes
     )
     return data.get("data", [])
 
@@ -126,6 +126,7 @@ def _mapillary_records(lat: float, lon: float, radius_m: float) -> list[dict]:
             "provider": "mapillary", "image_id": image_id,
             "lat": float(coords[1]), "lon": float(coords[0]), "heading": float(heading) % 360.0,
             "pano": pano, "captured_ms": int(im.get("captured_at") or 0), "url": url,
+            "thumb": im.get("thumb_256_url") or "",
             "width": int(im.get("width") or 0) or 2048, "height": int(im.get("height") or 0) or 1536,
             "focal": focal,
             "projection": "fisheye" if (im.get("camera_type") or "").lower() == "fisheye" else "perspective",
@@ -172,21 +173,54 @@ def _kartaview_records(lat: float, lon: float, radius_m: float) -> list[dict]:
 
 
 def select_images(records: list[dict], lat: float, lon: float, radius_m: float, max_images: int) -> list[dict]:
-    """Thin a dense set of photos to an even spread: one photo per ~12 m cell and
-    viewing quadrant, newest first, nearest cells first."""
+    """Choose which photos to scan so that the whole radius is covered evenly.
+
+    Step 1 keeps the newest photo per ~12 m cell and viewing quadrant. Step 2 is greedy
+    farthest-point sampling over those: start beside the crash, then keep adding the
+    photo that is farthest (in position and viewing direction) from everything already
+    chosen. Taking simply the nearest photos would put every one of them at the crash
+    point and leave the rest of the radius unseen; sampling a plain disc evenly would
+    put most of them on the rim, so the disc is stretched towards the centre first.
+    """
+    kx = 111_320 * math.cos(math.radians(lat))
     best: dict[tuple, dict] = {}
     for rec in records:
         dist = haversine_m(lat, lon, rec["lat"], rec["lon"])
         if dist > radius_m:
             continue
-        rec = {**rec, "dist": dist}
-        cell = (round((rec["lat"] - lat) * 111_320 / 12.0),
-                round((rec["lon"] - lon) * 111_320 * math.cos(math.radians(lat)) / 12.0))
-        key = (cell, -1 if rec["pano"] else int(rec["heading"] // 90))
+        x, y = (rec["lon"] - lon) * kx, (rec["lat"] - lat) * 111_320
+        # Stretch the middle of the disc (r -> sqrt(r R)) so sampling is denser near the crash,
+        # where a camera is most likely to have caught it, and thinner at the rim.
+        stretch = min(3.0, math.sqrt(radius_m / dist)) if dist > 1.0 else 3.0
+        rec = {**rec, "dist": dist, "_x": x * stretch, "_y": y * stretch}
+        key = ((round(x / 12.0), round(y / 12.0)), -1 if rec["pano"] else int(rec["heading"] // 90))
         prev = best.get(key)
         if prev is None or rec["captured_ms"] > prev["captured_ms"]:
             best[key] = rec
-    return sorted(best.values(), key=lambda r: r["dist"])[:max_images]
+    cands = sorted(best.values(), key=lambda r: r["dist"])
+    if len(cands) <= max_images:
+        chosen = cands
+    else:
+        def apart(a: dict, b: dict) -> float:
+            turn = 0.0 if (a["pano"] or b["pano"]) else abs((a["heading"] - b["heading"] + 180.0) % 360.0 - 180.0)
+            return math.hypot(a["_x"] - b["_x"], a["_y"] - b["_y"]) + 0.15 * turn  # facing the other way counts as ~27 m apart
+
+        chosen = [cands[0]]
+        nearest = [apart(c, cands[0]) for c in cands]
+        while len(chosen) < max_images:
+            i = max(range(len(cands)), key=nearest.__getitem__)
+            if nearest[i] <= 0.0:
+                break
+            chosen.append(cands[i])
+            for j, c in enumerate(cands):
+                d = apart(c, cands[i])
+                if d < nearest[j]:
+                    nearest[j] = d
+        chosen.sort(key=lambda r: r["dist"])
+    for rec in chosen:
+        rec.pop("_x", None)
+        rec.pop("_y", None)
+    return chosen
 
 
 def _frames(rec: dict) -> list[dict]:
@@ -194,7 +228,7 @@ def _frames(rec: dict) -> list[dict]:
         "provider": rec["provider"], "image_id": rec["image_id"], "lat": rec["lat"], "lon": rec["lon"],
         "captured": _iso_date(rec["captured_ms"]) if rec["captured_ms"] else "",
         "viewer_url": rec["viewer_url"], "attribution": rec["attribution"], "distance_m": round(rec["dist"], 1),
-        "url": rec["url"],
+        "url": rec["url"], "thumb": rec.get("thumb", ""),
     }
     tag = "mly" if rec["provider"] == "mapillary" else "kv"
     if rec["pano"]:
