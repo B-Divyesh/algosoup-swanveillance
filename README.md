@@ -17,6 +17,9 @@ Swanveillance takes the latitude and longitude of the crash and returns:
 | **List 2** | Premises with a camera **visible in a street-level photo**, each with a mailing address and an evidence image | Claude vision on street-level photos, traced to a building by line of sight |
 | **Public cameras** | State and city traffic cameras near the site, with their live snapshot | Official DOT / 511 / city open-data feeds |
 | **Leads** | Cameras other people already mapped | OpenStreetMap `man_made=surveillance` |
+| **Coverage** | For every camera, *did it see the crash?* — distance, line of sight through buildings, and facing | geometry, shown as LIKELY / MAYBE / BLOCKED / AWAY with converging "lines of fire" |
+| **Reconstruction** | A replay that steps through the cameras that could have captured the crash, best first | the coverage ranking |
+| **Evidence plan** | An ordered, deadline-stamped action list: who to write to first before footage is overwritten | the coverage ranking + List 1 |
 
 Nothing enters List 2 without a photo in which a reviewer can see the camera. Public data only.
 Nobody is contacted.
@@ -81,7 +84,7 @@ Measured on 13 Dec 2026, 100 m radius.
 |---|---|---|---|---|---|---|
 | 1 | South Congress Ave, Austin TX | 45 | 45 | 37 | 38 | 8 (nearest 91 m) |
 | 2 | Camelback Rd & 16th St, Phoenix AZ | 24 | 24 | 22 | 21 | 1 |
-| 3 | Peachtree St, Midtown Atlanta GA | 48 | 48 | 35 | 35 | 14 |
+| 3 | Peachtree St, Midtown Atlanta GA | 88 | 88 | ~60 | ~60 | 14 |
 | 4 | W 14th St, Houston Heights TX | 29 | 29 | 29 | 25 | no feed for Houston yet |
 | 5 | Arden Rd, Clintonville, Columbus OH | 1 | 1 | 1 | 1 | no feed for Ohio yet |
 
@@ -113,5 +116,9 @@ OpenFreeMap; satellite imagery by Esri.
   so and lists nothing.
 - A camera in a 2019 photo may be gone. The capture date is on every evidence image, and old photos
   are flagged.
+- The tool reports camera *locations* for preservation letters; it never accesses any private
+  camera's feed. The only live feeds shown are official public DOT/city cameras.
+- The reconstruction is a *coverage* replay (which cameras could have seen the crash), not a
+  physics simulation of the collision — there is no vehicle data to support that.
 - The building trace is geometric. Where two buildings sit on nearly the same line of sight, the
   premises is flagged for a person to confirm.
