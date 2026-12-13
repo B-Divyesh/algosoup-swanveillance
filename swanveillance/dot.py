@@ -231,6 +231,8 @@ SOURCES: list[dict] = [
      "nearby": _platform511("www.511pa.com", "PennDOT (511PA)")},
     {"key": "nvroads", "states": ["NV"], "agency": "Nevada DOT (NVRoads)", "bbox": (35.0, -120.1, 42.1, -114.0),
      "nearby": _platform511("www.nvroads.com", "Nevada DOT (NVRoads)")},
+    {"key": "ctroads", "states": ["CT"], "agency": "Connecticut DOT (CTRoads)", "bbox": (40.9, -73.8, 42.1, -71.7),
+     "nearby": _platform511("ctroads.org", "Connecticut DOT (CTRoads)")},
     {"key": "id511", "states": ["ID"], "agency": "Idaho Transportation Department (Idaho 511)",
      "bbox": (41.9, -117.3, 49.1, -111.0),
      "nearby": _platform511("511.idaho.gov", "Idaho Transportation Department (Idaho 511)")},
