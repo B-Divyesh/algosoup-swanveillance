@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import math
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Optional
 
 from . import config, net
@@ -68,18 +69,44 @@ def _iso_date(ms) -> str:
         return ""
 
 
-def _mapillary_records(lat: float, lon: float, radius_m: float) -> list[dict]:
-    w, s, e, n = bbox_around(lat, lon, radius_m)
+def _mapillary_tile(box: tuple[float, float, float, float]) -> list[dict]:
+    w, s, e, n = box
     data = net.get_json(
         f"{MAPILLARY}/images",
-        params={"fields": MAPILLARY_FIELDS, "bbox": f"{w:.6f},{s:.6f},{e:.6f},{n:.6f}", "limit": 1000},
+        params={"fields": MAPILLARY_FIELDS, "bbox": f"{w:.6f},{s:.6f},{e:.6f},{n:.6f}", "limit": 500},
         headers={"Authorization": f"OAuth {config.MAPILLARY_TOKEN}"},
         timeout=40,
         ttl=900,  # signed image URLs expire, so keep this short
-        cache_key=f"mapillary-images:{lat:.5f},{lon:.5f},{int(radius_m)}",
+        cache_key=f"mapillary-tile:{w:.5f},{s:.5f},{e:.5f},{n:.5f}",
     )
+    return data.get("data", [])
+
+
+def _mapillary_records(lat: float, lon: float, radius_m: float) -> list[dict]:
+    # Four quarter tiles instead of one big box: Mapillary answers small boxes far more
+    # reliably, and busy streets no longer crowd the rest out of a single capped reply.
+    w, s, e, n = bbox_around(lat, lon, radius_m)
+    tiles = [(w, s, lon, lat), (lon, s, e, lat), (w, lat, lon, n), (lon, lat, e, n)]
+    images: dict[str, dict] = {}
+    failures: list[str] = []
+
+    def fetch(box):
+        for attempt in range(2):
+            try:
+                return _mapillary_tile(box)
+            except net.FetchError as exc:
+                err = str(exc)
+        failures.append(err)
+        return []
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for rows in pool.map(fetch, tiles):
+            for im in rows:
+                images[str(im.get("id"))] = im
+    if not images and failures:
+        raise net.FetchError(failures[0])
     out = []
-    for im in data.get("data", []):
+    for im in images.values():
         geom = im.get("computed_geometry") or im.get("geometry") or {}
         coords = geom.get("coordinates") or []
         heading = im.get("computed_compass_angle")
