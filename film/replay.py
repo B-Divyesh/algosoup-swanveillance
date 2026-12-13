@@ -24,11 +24,20 @@ class Replay:
             self.box(-84, -38, 168, 76, WHITE, 0.2, 18, 2)
             self.box(-67, -36, 119, 72, "0a0e16", 1, 21)
             self.path(
-                [(-65, -20), (-28, -36), (17, -36), (48, -23), (50, 17), (-40, 31)], WHITE, 0.15
+                [(-65, -20), (-28, -36), (17, -36), (48, -23), (50, 17), (-40, 31)],
+                WHITE,
+                0.15,
             )
             for s in [-1, 1]:
                 self.path(
-                    [(-43, s * 31), (-34, s * 28), (12, s * 28), (36, s * 34), (-45, s * 34)], c
+                    [
+                        (-43, s * 31),
+                        (-34, s * 28),
+                        (12, s * 28),
+                        (36, s * 34),
+                        (-45, s * 34),
+                    ],
+                    c,
                 )
                 self.box(21, s * 43 - 4, 13, 8, c, 1, 3)
                 self.line(52, s * 29, 73, s * 23, WHITE, 0.55, 2)
@@ -57,7 +66,13 @@ class Replay:
                                 self.box(50, dy + 54, 87, 135, "2b303a", 1, 5)
                                 for a in range(6):
                                     self.line(
-                                        62, dy + 68 + a * 21, 126, dy + 68 + a * 21, INK, 0.65, 5
+                                        62,
+                                        dy + 68 + a * 21,
+                                        126,
+                                        dy + 68 + a * 21,
+                                        INK,
+                                        0.65,
+                                        5,
                                     )
                                 self.orb(210, dy + 246, 34, "30353c")
                                 self.orb(210, dy + 246, 24, "111419", 1, 3)
@@ -140,7 +155,15 @@ class Replay:
         self.mono("CRASH SIMULATION", 140, 106, 25)
         self.reveal("Who caught", 86, 456, 149, t, 1.22)
         self.reveal("it on camera?", 86, 616, 145, t, 1.44, LIGHT)
-        self.mono("SWANVEILLANCE    /    AUSTIN, TX", 94, 762, 30, WHITE, 0, ease(t, 1.75, 0.4))
+        self.mono(
+            "SWANVEILLANCE    /    AUSTIN, TX",
+            94,
+            762,
+            30,
+            WHITE,
+            0,
+            ease(t, 1.75, 0.4),
+        )
         self.box(0, 0, 1920, 1080, WHITE, 0.42 * shake)
 
     def cone(self, x, y, dest, c, letter, e):
@@ -166,8 +189,12 @@ class Replay:
                 -9 + 9 * ease(t, 0, 2.4),
             ):
                 self.intersection(u, 2.50, 2.55)
-                self.cone(-385, -268, [(-568, 115), (-105, 115)], HOT, "A", pop(t, 3.9, 0.68))
-                self.cone(221, -268, [(-186, 12), (96, 221)], BLUE, "B", pop(t, 5.86, 0.72))
+                self.cone(
+                    -385, -268, [(-568, 115), (-105, 115)], HOT, "A", pop(t, 3.9, 0.68)
+                )
+                self.cone(
+                    221, -268, [(-186, 12), (96, 221)], BLUE, "B", pop(t, 5.86, 0.72)
+                )
             for j in range(50):
                 self.box(74, 151, 420 + 8 * j, 820, INK, 0.139)
             self.box(75, 830, 1770, 142, INK, 0.95)
@@ -175,10 +202,21 @@ class Replay:
             if t < 3.61:
                 self.reveal("One possible", 125, 451, 90, t, 0.04)
                 self.reveal("collision.", 125, 557, 100, t, 0.2)
-                self.text("Which views matter?", 132, 697, 49, WHITE, 460, 0, ease(t, 1.35, 0.45))
+                self.text(
+                    "Which views matter?",
+                    132,
+                    697,
+                    49,
+                    WHITE,
+                    460,
+                    0,
+                    ease(t, 1.35, 0.45),
+                )
             else:
                 self.text("Two angles.", 127, 404, 92)
-                for i, (label, c) in enumerate([("The approach", HOT), ("The impact", BLUE)]):
+                for i, (label, c) in enumerate(
+                    [("The approach", HOT), ("The impact", BLUE)]
+                ):
                     v = pop(t, 3.69 + 2 * i, 0.52)
                     y = 542 + 114 * i
                     self.orb(175, y, 37 * v, c)
@@ -187,12 +225,30 @@ class Replay:
                 self.light(30, 500, 470, BLUE if impact > 0.5 else HOT, 0.13)
             pos = clamp(u / 2.5)
             self.mono(
-                "REWIND" if 3.45 < t < 4 else ("PAUSED" if pos == 1 else "REPLAY"), 136, 915, 28
+                "REWIND" if 3.45 < t < 4 else ("PAUSED" if pos == 1 else "REPLAY"),
+                136,
+                915,
+                28,
             )
             for j in range(141):
                 x = 330 + j * 8.85
                 h = 24 if j % 10 else 40
-                self.line(x, 901 - h / 2, x, 901 + h / 2, HOT if j <= pos * 140 else GREY, 0.94, 3)
+                self.line(
+                    x,
+                    901 - h / 2,
+                    x,
+                    901 + h / 2,
+                    HOT if j <= pos * 140 else GREY,
+                    0.94,
+                    3,
+                )
             self.box(326 + pos * 1239, 866, 9, 70, WHITE, 1, 3)
-            self.mono(f"{-2.5 * (1 - pos):.2f} s" if pos < 1 else "IMPACT", 1778, 915, 30, LIGHT, 1)
-        self.frame(t + 32, 7, "POSSIBLE SCENARIO   /   CONCEPT")
+            self.mono(
+                f"{-2.5 * (1 - pos):.2f} s" if pos < 1 else "IMPACT",
+                1778,
+                915,
+                30,
+                LIGHT,
+                1,
+            )
+        self.frame(t + 40, 8, "POSSIBLE SCENARIO   /   CONCEPT")

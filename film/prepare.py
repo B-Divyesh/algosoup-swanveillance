@@ -30,8 +30,11 @@ def rebuild_geometry(args, photos):
         len(d["businesses"]),
         len(d["public_cameras"]),
         len(d["frames"]),
-    ) != (30.2496, -97.7494, 45, 8, 24):
-        raise ValueError("The film is timed for the original Austin test, not a new sweep.")
+    ) != (30.2496, -97.7494, 44, 8, 24):
+        raise ValueError("Use the 44-business Austin coverage run.")
+    verdicts = [c["saw"]["verdict"] for c in d["public_cameras"]]
+    if verdicts != ["likely"] + ["blocked"] * 7 or d["providers"]["vision"]:
+        raise ValueError("The coverage and review scenes require the original results.")
 
     def xy(lat, lon):
         return [
@@ -43,7 +46,9 @@ def rebuild_geometry(args, photos):
     for e in json.loads(args.roads.read_text())["elements"]:
         kind = e.get("tags", {}).get("highway")
         if kind and e.get("geometry"):
-            width = {"primary": 10, "residential": 7, "tertiary": 8, "service": 3}.get(kind, 1)
+            width = {"primary": 10, "residential": 7, "tertiary": 8, "service": 3}.get(
+                kind, 1
+            )
             roads.append([width, [xy(*p) for p in e["geometry"]]])
     if not roads:
         raise ValueError("Expected normalized OSM ways with geometry")
@@ -64,10 +69,16 @@ def rebuild_geometry(args, photos):
                 roads=roads,
                 photos=photos,
                 blocks=[
-                    [[xy(*pt) for pt in b["ring"]], b.get("height_m") or 6] for b in d["buildings"]
+                    [[xy(*pt) for pt in b["ring"]], b.get("height_m") or 6]
+                    for b in d["buildings"]
                 ],
                 points=[xy(b["lat"], b["lon"]) for b in d["businesses"]],
                 cameras=[xy(b["lat"], b["lon"]) for b in d["public_cameras"]],
+                verdicts=verdicts,
+                rows=[
+                    [b["name"], b["address_text"], round(b["distance_m"])]
+                    for b in d["businesses"][:5]
+                ],
             )
         )
     )
@@ -87,13 +98,7 @@ def main():
         rebuild_geometry(args, photos)
     else:
         Path("austin.json").write_bytes(SNAPSHOT.read_bytes())
-    fetch("rock.mp3", "https://incompetech.com/music/royalty-free/mp3-royaltyfree/Iron%20Bacon.mp3")
-    for asset in ("kokoro-v1.0.onnx", "voices-v1.0.bin"):
-        fetch(
-            asset,
-            "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/"
-            + asset,
-        )
+    fetch("city.jpg", "https://cctv.austinmobility.io/image/124.jpg")
     fetch(
         "Inter.ttf",
         "https://raw.githubusercontent.com/google/fonts/main/ofl/inter/Inter%5Bopsz,wght%5D.ttf",
@@ -103,7 +108,9 @@ def main():
         "https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexmono/IBMPlexMono-Medium.ttf",
     )
     for w in (460, 640, 760):
-        instantiateVariableFont(TTFont("Inter.ttf"), {"wght": w, "opsz": 32}).save(f"{w}.ttf")
+        instantiateVariableFont(TTFont("Inter.ttf"), {"wght": w, "opsz": 32}).save(
+            f"{w}.ttf"
+        )
     for key in photos:
         if not Path(key + ".jpg").exists():
             from swanveillance.config import MAPILLARY_TOKEN
