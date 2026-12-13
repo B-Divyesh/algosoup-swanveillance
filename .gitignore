@@ -1,15 +1,17 @@
-# secrets
-.env
-.env.*
+# secrets: every env-style file is ignored except the documented example
+.env*
 !.env.example
+/env
+/env.*
+/env_*
+*env_updated*
+*.key
+*.pem
+*secret*
+*credential*
 
 # local state
 .venv/
 __pycache__/
 *.pyc
 data/
-
-# user-supplied secrets file
-/env
-env.*
-*.key
