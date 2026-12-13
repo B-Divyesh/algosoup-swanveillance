@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 
 from . import config, dot, geocode, imagery, net, osm, vision, westkite
-from .geo import compass, destination, haversine_m, point_in_polygon, ray_hit_polygon
+from .geo import angle_diff, bearing_deg, compass, destination, haversine_m, point_in_polygon, ray_hit_polygon
 
 PUBLIC_RADIUS_M = 800.0       # traffic cameras sit on tall poles and see a long way
 MAX_CAMERA_RANGE_M = 90.0     # how far from the photographer a spotted camera can plausibly be
@@ -272,9 +272,15 @@ def _strand_public(job: Job) -> None:
             job.result["public_cameras"] = found["cameras"]
             job.result["public_coverage"].update({"checked": found["checked"], "failed": found["failed"]})
             job.version += 1
+        if job.area_ready.wait(timeout=30) and job.area is not None:
+            with job.lock:
+                for c in found["cameras"]:
+                    c["saw"] = assess_coverage(job.area, c["lat"], c["lon"])
+                job.version += 1
         if found["checked"]:
+            likely = sum(1 for c in found["cameras"] if c.get("saw", {}).get("verdict") == "likely")
             job.log("public", f"{', '.join(found['checked'])}: {len(found['cameras'])} public traffic cameras "
-                              f"within {int(PUBLIC_RADIUS_M)} m")
+                              f"within {int(PUBLIC_RADIUS_M)} m" + (f", {likely} with a clear view of the crash" if likely else ""))
         elif not found["failed"]:
             msg = (f"No public traffic-camera feed is integrated for {state or 'this location'} yet "
                    f"(covered: {', '.join(dot.COVERED_STATES)}).")
@@ -291,6 +297,74 @@ def _strand_public(job: Job) -> None:
 
 def _norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
+
+
+LIKELY_M = 120.0      # a camera this close, with a clear view, most likely caught the crash
+POSSIBLE_M = 260.0    # beyond this it is a long shot even with a clear view
+FRONT_DEG = 75.0      # half-angle of a camera's assumed field of view, when we know its facing
+
+COVERAGE_NOTE = {
+    "likely": "Clear line of sight, {d} m away: this camera most likely captured the crash.",
+    "possible": "Clear line of sight, {d} m away: it may have captured the crash.",
+    "blocked": "A building stands between this camera and the crash, so it probably did not see it.",
+    "away": "The camera faces away from the crash, so it probably did not see it.",
+    "far": "{d} m from the crash: unlikely to have captured it.",
+}
+COVERAGE_RANK = {"likely": 0, "possible": 1, "far": 2, "away": 3, "blocked": 4, "unknown": 5}
+
+
+def _los_clear(area: osm.Area, cam_lat: float, cam_lon: float, skip: set):
+    """Is the straight line from a camera to the crash clear of buildings?"""
+    import math
+    cx, cy = area.frame.to_xy(cam_lat, cam_lon)
+    dist = math.hypot(cx, cy)
+    if dist < 2.0:
+        return True, None
+    brg = math.degrees(math.atan2(-cx, -cy)) % 360.0  # bearing from the camera toward the crash (origin)
+    blocker, limit = None, dist - 3.0
+    for b in area.buildings:
+        if b["id"] in skip or point_in_polygon(cx, cy, b["xy"]):
+            continue
+        t = ray_hit_polygon(cx, cy, brg, b["xy"], limit)
+        if t is not None and t < limit:
+            limit, blocker = t, b
+    return blocker is None, blocker
+
+
+def assess_coverage(area: Optional[osm.Area], cam_lat: float, cam_lon: float,
+                    direction: Optional[float] = None, skip_ids=()) -> dict:
+    """Did this camera plausibly capture the crash? Judged on distance, a clear line of
+    sight through the building footprints, and (when the camera's facing is known) whether
+    the crash is in front of it. Honest by design: an unknown facing is never read as a hit."""
+    if area is None:
+        d = None
+        verdict, clear, blocker, front = "unknown", None, None, None
+    else:
+        d = haversine_m(area.lat, area.lon, cam_lat, cam_lon)
+        ox, oy = area.frame.to_xy(area.lat, area.lon)
+        skip = set(skip_ids) | {b["id"] for b in area.buildings if point_in_polygon(ox, oy, b["xy"])}
+        clear, blocker = _los_clear(area, cam_lat, cam_lon, skip)
+        front = None
+        if direction is not None:
+            front = abs(angle_diff(bearing_deg(cam_lat, cam_lon, area.lat, area.lon), direction)) <= FRONT_DEG
+        if front is False:
+            verdict = "away"
+        elif not clear:
+            verdict = "blocked"
+        elif d <= LIKELY_M:
+            verdict = "likely"
+        elif d <= POSSIBLE_M:
+            verdict = "possible"
+        else:
+            verdict = "far"
+    return {
+        "verdict": verdict,
+        "distance_m": round(d, 1) if d is not None else None,
+        "line_of_sight": clear,
+        "in_front": front,
+        "blocked_by": blocker["id"] if blocker else "",
+        "note": COVERAGE_NOTE.get(verdict, "").format(d=round(d) if d is not None else "?"),
+    }
 
 
 def locate(det: dict, frame: dict, img_w: int, area: Optional[osm.Area]) -> dict:
@@ -439,6 +513,8 @@ def _process_frame(job: Job, frame: dict) -> list[dict]:
         else:
             public, why = False, ""
         det["street_reason"] = why
+        skip = {loc["building"]["id"]} if loc["building"] else set()
+        det["saw"] = assess_coverage(job.area, loc["point"][0], loc["point"][1], skip_ids=skip)
         address, source, parcel = (dict(geocode.EMPTY), "", None) if public else _premises_address(job, loc)
         with job.lock:
             job._evidence_n += 1
@@ -472,13 +548,16 @@ def _integrate(job: Job, found: list[dict]) -> None:
                 "box": list(det["box"]), "image_size": item.get("image_size"),
                 "lat": loc["point"][0], "lon": loc["point"][1],
                 "method": loc["method"], "ambiguous": loc["ambiguous"], "street_reason": det.get("street_reason", ""),
+                "saw": det.get("saw", {"verdict": "unknown"}),
                 "frame": {k: frame.get(k) for k in ("id", "lat", "lon", "captured", "viewer_url", "provider",
                                                     "attribution", "image_id")},
             }
             if item["public"]:
                 job.result["street_cameras"].append(cam)
                 continue
-            key = b["id"] if b else "pt:" + (osm.format_address(item["address"]) or "%.5f,%.5f" % loc["point"])
+            addr = item["address"]
+            addr_key = osm.format_address(addr) if (addr.get("number") and addr.get("street")) else ""
+            key = b["id"] if b else "pt:" + (addr_key or "%.5f,%.5f" % loc["point"])
             entry = next((p for p in premises if p["key"] == key), None)
             if entry is None:
                 tenants = [x for x in (area.businesses if area else []) if b and x.get("building_id") == b["id"]]
@@ -499,12 +578,13 @@ def _integrate(job: Job, found: list[dict]) -> None:
                     "parcel": {k: parcel.get(k) for k in ("owner_name", "owner_type", "owner_mailing_address",
                                                              "absentee_owner", "use", "subtype", "year_built", "apn",
                                                              "county", "url", "exact")} if parcel.get("owner_name") or parcel.get("apn") else None,
-                    "cameras": [], "confidence": 0.0, "review": "unreviewed", "flags": [],
+                    "cameras": [], "confidence": 0.0, "review": "unreviewed", "flags": [], "saw": "unknown",
                 }
                 premises.append(entry)
             entry["cameras"].append(cam)
-            entry["cameras"].sort(key=lambda c: -c["confidence"])
-            entry["confidence"] = entry["cameras"][0]["confidence"]
+            entry["cameras"].sort(key=lambda c: (COVERAGE_RANK.get(c["saw"]["verdict"], 5), -c["confidence"]))
+            entry["confidence"] = max(c["confidence"] for c in entry["cameras"])
+            entry["saw"] = min((c["saw"]["verdict"] for c in entry["cameras"]), key=lambda v: COVERAGE_RANK.get(v, 5))
             flags = set(entry["flags"])
             if cam["ambiguous"]:
                 flags.add("A neighbouring building is on nearly the same line of sight: confirm which one")
@@ -522,7 +602,7 @@ def _integrate(job: Job, found: list[dict]) -> None:
             if det["mounted_on"] == "pole":
                 flags.add("Pole-mounted camera: owner may not be this building")
             entry["flags"] = sorted(flags)
-        premises.sort(key=lambda p: (-p["confidence"], p["distance_m"]))
+        premises.sort(key=lambda p: (COVERAGE_RANK.get(p.get("saw", "unknown"), 5), -p["confidence"], p["distance_m"]))
         job.version += 1
 
 

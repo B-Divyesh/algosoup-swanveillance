@@ -34,7 +34,8 @@
       <div class="counter violet"><b id="n-pub">0</b><span>PUBLIC CAMS</span></div>
       <div class="counter plain"><b id="n-clock">0.0</b><span>SECONDS</span></div>
     </div>
-    <button class="btn amber" id="btn-pack" disabled>EXPORT PRESERVATION PACK</button>
+    <button class="btn" id="btn-plan" disabled>EVIDENCE PLAN</button>
+      <button class="btn amber" id="btn-pack" disabled>EXPORT PRESERVATION PACK</button>
   </header>
 
   <aside class="panel rail">
@@ -95,10 +96,16 @@
       <div class="view" id="finder-view" title="Open full size"><img id="finder-img" alt="Camera view" referrerpolicy="no-referrer"></div>
       <div class="cap"><span id="finder-cap"></span><span id="finder-clock"></span></div>
     </div>
+    <div class="replaycap" id="replaycap" hidden><b id="replaycap-step"></b><span id="replaycap-text"></span></div>
+    <div class="planwrap" id="planwrap" hidden>
+      <div class="planhead"><span>EVIDENCE PLAN · <em id="plan-site"></em></span><span class="grow"></span><button class="btn small" id="plan-print">PRINT / PACK</button><button class="btn small" id="plan-close">CLOSE</button></div>
+      <div class="planbody" id="plan-body"></div>
+    </div>
     <div class="pickhint">CLICK THE CRASH LOCATION</div>
     <div class="mapctl">
       <button class="btn small on" id="btn-3d" title="Tilt the map and extrude buildings">3D</button>
       <button class="btn small on" id="btn-orbit" title="Slowly orbit the site while a sweep runs">ORBIT</button>
+      <button class="btn small" id="btn-replay" title="Replay which cameras could have captured the crash">▶ REPLAY</button>
       <button class="btn small" id="btn-sat" title="Switch to satellite imagery">SATELLITE</button>
     </div>
     <div class="legend">

@@ -19,11 +19,11 @@ from . import config, net
 
 API = "https://api.westkite.com/v1"
 PLACE_MIN_CONFIDENCE = 0.75
-PARCEL_MAX_SNAP_M = 30.0  # a "nearest" parcel further away than this is a guess, so it is not used
+PARCEL_MAX_SNAP_M = 10.0  # a "nearest" parcel further away than this is a guess, so it is not used
 
 _DIRECTIONALS = {"N", "S", "E", "W", "NE", "NW", "SE", "SW"}
 _KEEP_UPPER = _DIRECTIONALS | {"LLC", "LP", "LLP", "PLLC", "PC", "NA", "USA", "II", "III", "IV", "PO"}
-_UNIT_RE = re.compile(r"[,\s]+((?:ste|suite|unit|apt|bldg|building|fl|floor|#)\.?\s*[\w-]+.*)$", re.I)
+_UNIT_RE = re.compile(r"[,\s]+((?:(?:ste|suite|unit|apt|bldg|building|fl|floor)\b\.?\s*|#\s*)(?:[\w-]*\d[\w-]*|[A-Za-z]{1,2})\b.*)$", re.I)
 
 
 def enabled() -> bool:
@@ -75,14 +75,28 @@ def split_street(line: str) -> tuple[str, str, str]:
 # --------------------------------------------------------------------------- businesses
 
 def places(lat: float, lon: float, radius_m: float) -> list[dict]:
-    """Open businesses within radius_m, nearest first. About $0.001 per row."""
-    data = _get(
-        "/find/places",
-        {"lat": f"{lat:.6f}", "lng": f"{lon:.6f}", "radius_m": int(radius_m), "limit": 100, "max_cost_usd": 0.15},
-        f"westkite-places:{lat:.5f},{lon:.5f},{int(radius_m)}", 6 * 3600,
-    ) or {}
+    """Open businesses within radius_m, nearest first. About $0.001 per row.
+
+    The API answers 50 rows a page, so follow next_cursor (up to a few pages) or a dense
+    block loses every listing past the 50th-nearest."""
+    rows: list[dict] = []
+    seen_ids: set = set()
+    cursor = ""
+    for page in range(5):
+        params = {"lat": f"{lat:.6f}", "lng": f"{lon:.6f}", "radius_m": int(radius_m), "limit": 100, "max_cost_usd": 0.15}
+        if cursor:
+            params["cursor"] = cursor
+        data = _get("/find/places", params, f"westkite-places-v2:{lat:.5f},{lon:.5f},{int(radius_m)}:{page}", 6 * 3600) or {}
+        for r in data.get("places", []):
+            rid = r.get("id")
+            if rid not in seen_ids:
+                seen_ids.add(rid)
+                rows.append(r)
+        cursor = data.get("next_cursor") or ""
+        if not data.get("has_more") or not cursor:
+            break
     out = []
-    for p in data.get("places", []):
+    for p in rows:
         name = (p.get("name") or "").strip()
         if not name or p.get("operating_status") != "open":
             continue
@@ -92,6 +106,8 @@ def places(lat: float, lon: float, radius_m: float) -> list[dict]:
         number, street, unit = split_street(p.get("address") or "")
         if not number and isinstance(store.get("address"), str):
             number, street, unit = split_street(store["address"])
+        if not street:
+            continue  # a place with no street address is a map-centroid placeholder, not mailable
         region = (p.get("region") or "").split("-")[-1]
         details = p.get("details") or {}
         hours = (details.get("opening_hours") or {}).get("value") or store.get("opening_hours") or ""
@@ -122,15 +138,22 @@ def parcel_at(lat: float, lon: float) -> Optional[dict]:
     if not results:
         return None
     r = results[0]
-    if r.get("nearest") and float(r.get("distance_m") or 0) > PARCEL_MAX_SNAP_M:
+    if r.get("nearest") and (r.get("distance_m") is None or float(r.get("distance_m") or 1e9) > PARCEL_MAX_SNAP_M):
         return None
     title, _, use = (r.get("title") or "").partition(" · ")
-    street_line, _, city = title.partition(",")
-    number, street, unit = split_street(smart_title(street_line))
+    parts = [p.strip() for p in title.split(",")]
+    number, street, unit = split_street(smart_title(parts[0] if parts else ""))
+    city, state, postcode = "", "", ""
+    for part in parts[1:]:
+        m = re.fullmatch(r"([A-Za-z]{2})\s+(\d{5}(?:-\d{4})?)", part)
+        if m:
+            state, postcode = m.group(1).upper(), m.group(2).split("-")[0]
+        elif part and not city:
+            city = smart_title(part)
     return {
         "property_id": r.get("id", ""),
         "number": number, "street": street, "unit": unit,
-        "city": smart_title(city.strip()),
+        "city": city, "state": state, "postcode": postcode,
         "use": use.strip(),
         "units_on_parcel": len(results),
         "exact": not r.get("nearest"),

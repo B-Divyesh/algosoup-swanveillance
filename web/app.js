@@ -6,8 +6,9 @@
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const safeUrl = (u) => {
+    if (typeof u !== 'string' || !u.trim()) return '';
     try {
-      const x = new URL(u, location.origin);
+      const x = new URL(u, location.origin); // base lets our own /evidence/... paths resolve
       return x.protocol === 'http:' || x.protocol === 'https:' ? x.href : '';
     } catch (e) { return ''; }
   };
@@ -106,7 +107,7 @@
     if (map.getLayer('building')) map.setPaintProperty('building', 'fill-opacity', 0.25);
     map.addSource('sat', { type: 'raster', tileSize: 256, maxzoom: 19, tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'], attribution: 'Imagery © Esri and its data providers' });
     map.addLayer({ id: 'sat', type: 'raster', source: 'sat', layout: { visibility: state.sat ? 'visible' : 'none' }, paint: { 'raster-saturation': -0.45, 'raster-brightness-max': 0.72 } });
-    for (const id of ['ring', 'scope', 'beam', 'pulse', 'buildings', 'cone', 'rays', 'frames', 'tracers', 'bases', 'stems', 'pillar']) {
+    for (const id of ['ring', 'scope', 'beam', 'pulse', 'buildings', 'cone', 'rays', 'coverage', 'cflow', 'replayline', 'frames', 'tracers', 'bases', 'stems', 'pillar']) {
       map.addSource(id, { type: 'geojson', data: EMPTY });
     }
     // Ground plane first, then everything extruded, so 3D shapes sit in front of what is on the ground.
@@ -121,6 +122,9 @@
       paint: { 'line-color': ['match', ['get', 'role'], 'premises', '#f5a623', 'selected', '#ffd27a', 'tenant', '#35e1d0', '#2b3a52'], 'line-width': ['match', ['get', 'role'], 'premises', 1.6, 'selected', 2.2, 0.7], 'line-opacity': 0.9 },
     });
     map.addLayer({ id: 'rays', type: 'line', source: 'rays', paint: { 'line-color': '#f5a623', 'line-width': ['case', ['get', 'sel'], 2, 1], 'line-opacity': ['case', ['get', 'sel'], 0.95, 0.4], 'line-dasharray': [2, 2] } });
+    map.addLayer({ id: 'coverage', type: 'line', source: 'coverage', paint: { 'line-color': ['get', 'c'], 'line-width': ['get', 'w'], 'line-opacity': ['get', 'o'], 'line-blur': 0.4 } });
+    map.addLayer({ id: 'cflow', type: 'circle', source: 'cflow', paint: { 'circle-radius': 3, 'circle-color': ['get', 'c'], 'circle-blur': 0.3, 'circle-opacity': ['get', 'o'] } });
+    map.addLayer({ id: 'replayline', type: 'line', source: 'replayline', paint: { 'line-color': '#ffffff', 'line-width': 3, 'line-opacity': 0.9, 'line-blur': 0.6 } });
     map.addLayer({
       id: 'frames', type: 'circle', source: 'frames',
       paint: {
@@ -159,7 +163,7 @@
       mirror(); setInterval(mirror, 700);
     }, Number(params.get('mirror') || 5000));
   }
-  const stopOrbit = (e) => { if (e && e.originalEvent) state.userMoved = true; };
+  const stopOrbit = (e) => { if (e && e.originalEvent) { state.userMoved = true; state.replaying = false; } };
   ['dragstart', 'rotatestart', 'pitchstart', 'zoomstart'].forEach((ev) => map.on(ev, stopOrbit));
   map.on('mousemove', (e) => {
     const { lat, lng } = e.lngLat;
@@ -335,6 +339,18 @@
     }
     map.getSource('rays').setData(fc(rays));
 
+    // Line of fire: a bright line from each camera that plausibly saw the crash, to the crash.
+    const fire = [];
+    const addFire = (clat, clon, v) => {
+      if (v !== 'likely' && v !== 'possible') return;
+      fire.push(feat('LineString', [[clon, clat], [lon, lat]], { c: SAW[v].color, w: v === 'likely' ? 2.4 : 1.4, o: v === 'likely' ? 0.85 : 0.4, v }));
+    };
+    for (const p of d.premises) { if (p.review !== 'rejected') addFire(p.cameras[0].lat, p.cameras[0].lon, sawOf(p)); }
+    for (const c of d.street_cameras) addFire(c.lat, c.lon, (c.saw || {}).verdict);
+    for (const c of d.public_cameras) addFire(c.lat, c.lon, (c.saw || {}).verdict);
+    state.fire = fire;
+    map.getSource('coverage').setData(fc(fire));
+
     // View cones: every photo being scanned right now, and the photo behind the selected sighting.
     const cones = [];
     for (const f of d.frames) {
@@ -398,6 +414,17 @@
       const ph = (ts / 2200) % 1;
       map.getSource('pulse').setData(fc([feat('LineString', circle(lat, lon, Math.max(2, r * ph), 64), { o: 0.7 * (1 - ph) })]));
 
+      // dots flowing in along the lines of fire
+      const fire = state.fire || [];
+      if (fire.length) {
+        const flow = [];
+        fire.forEach((f, k) => {
+          const [a, b] = f.geometry.coordinates;
+          const t = (ts / 1600 + k * 0.17) % 1;
+          flow.push(feat('Point', [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], { c: f.properties.c, o: (f.properties.v === 'likely' ? 0.9 : 0.5) * (0.4 + 0.6 * Math.sin(t * Math.PI)) }));
+        });
+        map.getSource('cflow').setData(fc(flow));
+      }
       const selP = selectedPremises();
       if (selP) {
         const dots = [];
@@ -450,6 +477,7 @@
     $('t-leads').textContent = d.osm_cameras.length;
     $('btn-pack').disabled = false;
     $('btn-csv').disabled = false;
+    $('btn-plan').disabled = false;
 
     const hud = $('hud-status');
     const running = state.status === 'running';
@@ -572,6 +600,16 @@
   // ------------------------------------------------------------------ tables
   const link = (url, text) => { const u = safeUrl(url); return u ? `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : ''; };
   const isSel = (type, id) => state.sel && state.sel.type === type && state.sel.id === id;
+  const SAW = {
+    likely: { label: 'LIKELY SAW IT', cls: 'green', color: '#4ade80' },
+    possible: { label: 'MAYBE SAW IT', cls: 'amber', color: '#f5a623' },
+    far: { label: 'TOO FAR', cls: '', color: '#8492a8' },
+    away: { label: 'FACING AWAY', cls: '', color: '#8492a8' },
+    blocked: { label: 'VIEW BLOCKED', cls: 'red', color: '#8492a8' },
+    unknown: { label: '', cls: '', color: '#8492a8' },
+  };
+  const sawOf = (p) => (typeof p.saw === 'string' ? p.saw : (p.cameras && p.cameras[0] && p.cameras[0].saw && p.cameras[0].saw.verdict) || 'unknown');
+  const sawChip = (v, note) => { const m = SAW[v] || SAW.unknown; return m.label ? `<span class="chip ${m.cls}"${note ? ` title="${esc(note)}"` : ''}>${m.label}</span>` : ''; };
   const hostOf = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch (e) { return u; } };
 
   function renderTable() {
@@ -582,9 +620,10 @@
     const camB = cameraBuildings();
     if (state.tab === 'businesses') {
       if (!d.businesses.length) html = `<div class="empty">${d.stages.map === 'running' ? 'Loading map data…' : d.stages.map === 'error' ? 'Map data could not be loaded. See the live feed.' : `No named businesses are mapped within ${Math.round(d.site.radius_m)} m of this point.`}</div>`;
-      else html = `<table><thead><tr><th>#</th><th>BUSINESS</th><th class="num">DIST</th><th>MAILING ADDRESS</th><th>PHONE</th><th>WEBSITE / EMAIL</th></tr></thead><tbody>${d.businesses.map((b, i) => `
+      else html = `<table><thead><tr><th>#</th><th>CAM</th><th>BUSINESS</th><th class="num">DIST</th><th>MAILING ADDRESS</th><th>PHONE</th><th>WEBSITE / EMAIL</th></tr></thead><tbody>${d.businesses.map((b, i) => `
         <tr data-type="business" data-id="${esc(b.id)}" class="${isSel('business', b.id) ? 'sel' : ''}" style="animation-delay:${Math.min(i, 20) * 18}ms">
           <td class="num">${i + 1}</td>
+          <td>${camB.has(b.building_id) ? `<img class="thumb goto" data-goto="${esc(camB.get(b.building_id).id)}" loading="lazy" src="${esc(safeUrl(camB.get(b.building_id).cameras[0].evidence_url))}" alt="Camera on this building" title="Camera on this building — open ${esc(camB.get(b.building_id).id)}">` : '<span class="nocam">—</span>'}</td>
           <td><b>${esc(b.name)}</b>${camB.has(b.building_id) ? `<span class="chip amber goto" data-goto="${esc(camB.get(b.building_id).id)}" title="A camera on this building is visible in a street photo">CAMERA · ${esc(camB.get(b.building_id).id)}</span>` : ''}<span class="sub">${esc(b.category)}</span></td>
           <td class="num">${fmtM(b.distance_m)}</td>
           <td class="addr">${b.address_text ? esc(b.address_text) : '<span class="warn">not resolved</span>'}${b.address_complete ? '' : '<span class="sub warn">incomplete: check before mailing</span>'}</td>
@@ -593,11 +632,12 @@
         </tr>`).join('')}</tbody></table>`;
     } else if (state.tab === 'premises') {
       if (!d.premises.length) html = `<div class="empty">${premisesEmpty(d)}</div>`;
-      else html = `<table><thead><tr><th>ID</th><th>EVIDENCE</th><th>MAILING ADDRESS</th><th>CAMERA</th><th>CONFIDENCE</th><th class="num">DIST</th><th>REVIEW</th></tr></thead><tbody>${d.premises.map((p, i) => `
+      else html = `<table><thead><tr><th>ID</th><th>EVIDENCE</th><th>MAILING ADDRESS</th><th>SAW CRASH</th><th>CAMERA</th><th>CONFIDENCE</th><th class="num">DIST</th><th>REVIEW</th></tr></thead><tbody>${d.premises.map((p, i) => `
         <tr data-type="premises" data-id="${esc(p.id)}" class="${isSel('premises', p.id) ? 'sel' : ''} ${esc(p.review)}" style="animation-delay:${Math.min(i, 20) * 18}ms">
           <td class="mono">${esc(p.id)}</td>
           <td><img class="thumb" loading="lazy" src="${esc(safeUrl(p.cameras[0].evidence_url))}" alt="Evidence photo"></td>
           <td class="addr">${p.address_text ? `<b>${esc(p.address_text)}</b>` : '<span class="warn">address unresolved</span>'}<span class="sub">${esc(p.name || p.kind)}${p.flags.length ? ` · <span class="warn">${p.flags.length} check${p.flags.length > 1 ? 's' : ''}</span>` : ''}</span></td>
+          <td>${sawChip(sawOf(p), p.cameras[0].saw && p.cameras[0].saw.note) || '<span class="sub">—</span>'}</td>
           <td>${esc(p.cameras[0].camera_type.replace(/_/g, ' '))}<span class="sub">${p.cameras.length} view${p.cameras.length > 1 ? 's' : ''}</span></td>
           <td class="mono"><span class="conf"><i style="width:${Math.round(p.confidence * 100)}%"></i></span>${pct(p.confidence)}</td>
           <td class="num">${fmtM(p.distance_m)}</td>
@@ -609,7 +649,7 @@
           <td><b>${esc(c.name)}</b><span class="sub">${esc(c.agency)}</span></td>
           <td class="num">${fmtM(c.distance_m)}</td>
           <td class="mono">site is ${esc(c.site_direction)} of camera</td>
-          <td><span class="chip ${c.likelihood === 'likely in view' ? 'violet' : ''}">${esc(c.likelihood.toUpperCase())}</span></td>
+          <td>${c.saw && SAW[c.saw.verdict] && SAW[c.saw.verdict].label ? sawChip(c.saw.verdict, c.saw.note) : `<span class="chip ${c.likelihood === 'likely in view' ? 'violet' : ''}">${esc(c.likelihood.toUpperCase())}</span>`}</td>
           <td>${esc(c.note)}</td>
         </tr>`).join('');
       const street = d.street_cameras.map((c, i) => `
@@ -710,6 +750,7 @@
       <div class="pad"><div class="kicker">LETTERS TO SEND</div>${kv([
         ['READY TO MAIL', `<b style="font-size:15px">${complete + live.filter((p) => p.address_complete).length}</b> addresses complete (number, street, city, state, ZIP)`],
         ['CHECK FIRST', (d.businesses.length - complete) + live.filter((p) => !p.address_complete || p.flags.length).length ? `<span style="color:var(--amber)">${[d.businesses.length - complete ? plural(d.businesses.length - complete, 'business address', 'business addresses') : '', live.filter((p) => !p.address_complete || p.flags.length).length ? plural(live.filter((p) => !p.address_complete || p.flags.length).length, 'camera premises', 'camera premises') : ''].filter(Boolean).join(' and ')} to check by hand</span>` : ''],
+        ['LIKELY SAW IT', (() => { const n = live.filter((p) => sawOf(p) === 'likely').length + d.street_cameras.filter((c) => (c.saw || {}).verdict === 'likely').length + d.public_cameras.filter((c) => (c.saw || {}).verdict === 'likely').length; return n ? `<b style="color:var(--green);font-size:15px">${n}</b> camera${n === 1 ? '' : 's'} had a clear view of the crash — write to these first` : ''; })()],
         ['PRIORITY', live.length ? `${live.length} premises ${live.length === 1 ? 'has' : 'have'} a camera a reviewer can see in the photo` : ''],
         ['AGENCIES', d.public_cameras.length ? `${plural(new Set(d.public_cameras.map((c) => c.agency)).size, 'roads authority', 'roads authorities')} to ask about ${plural(d.public_cameras.length, 'traffic camera')}` : ''],
       ])}</div>
@@ -730,7 +771,7 @@
     const ev = safeUrl(c.evidence_url);
     return `<div class="pad"><div class="kicker" style="color:var(--amber)">LIST 2 · PREMISES ${esc(p.id)}</div>
         <h2>${p.address_text ? esc(p.address_text) : 'Address unresolved'}</h2>
-        <div><span class="chip amber">${esc(p.kind.toUpperCase())}</span> <span class="chip">${fmtM(p.distance_m)} FROM CRASH</span> <span class="chip ${p.review === 'confirmed' ? 'green' : p.review === 'rejected' ? 'red' : ''}">${esc(p.review.toUpperCase())}</span></div></div>
+        <div>${sawChip(sawOf(p))} <span class="chip amber">${esc(p.kind.toUpperCase())}</span> <span class="chip">${fmtM(p.distance_m)} FROM CRASH</span> <span class="chip ${p.review === 'confirmed' ? 'green' : p.review === 'rejected' ? 'red' : ''}">${esc(p.review.toUpperCase())}</span></div></div>
       <div class="pad">
         <div class="evidence" data-open="${esc(ev)}" title="Open full size"><span class="tag">TARGET LOCK</span><img src="${esc(ev)}" alt="Evidence photo with the camera boxed"></div>
         ${p.cameras.length > 1 ? `<div class="thumbs">${p.cameras.map((x, i) => `<img data-ev="${i}" class="${i === idx ? 'on' : ''}" src="${esc(safeUrl(x.evidence_url))}" alt="View ${i + 1}">`).join('')}</div>` : ''}
@@ -747,6 +788,7 @@
         ['MODEL SAW', esc(c.what_i_see)],
         ['PREMISES', esc(c.premises_description)],
         ['SIGNAGE READ', esc(c.visible_text)],
+        ['SAW THE CRASH', c.saw && SAW[c.saw.verdict] ? `${sawChip(c.saw.verdict)} <span style="color:var(--dim)">${esc(c.saw.note)}</span>` : ''],
         ['TRACED BY', esc(c.method)],
         ['LINE OF SIGHT', `<span class="mono">bearing ${Math.round(c.bearing)}°${c.range_m != null ? `, ${Math.round(c.range_m)} m from the photo position` : ''}</span>`],
         ['PHOTO', `${esc(c.frame.provider || '')} ${c.frame.captured ? `· taken ${esc(c.frame.captured)}` : ''} ${link(c.frame.viewer_url, 'open original')}`],
@@ -774,7 +816,7 @@
         ['WEBSITE', link(b.website, hostOf(b.website))],
         ['EMAIL', esc(b.email)],
         ['HOURS', esc(b.opening_hours)],
-        ['CAMERA', cameraBuildings().has(b.building_id) ? `<span style="color:var(--amber)">A camera on this building is visible in a street photo: premises ${esc(cameraBuildings().get(b.building_id).id)} in List 2.</span>` : ''],
+        ['CAMERA', cameraBuildings().has(b.building_id) ? `<div class="evidence" data-open="${esc(safeUrl(cameraBuildings().get(b.building_id).cameras[0].evidence_url))}" style="margin:2px 0 6px"><img src="${esc(safeUrl(cameraBuildings().get(b.building_id).cameras[0].evidence_url))}" alt="Camera on this building"></div><span style="color:var(--amber)">A camera on this building is visible in a street photo.</span> <span class="chip amber goto" data-goto="${esc(cameraBuildings().get(b.building_id).id)}">OPEN ${esc(cameraBuildings().get(b.building_id).id)}</span>` : '<span style="color:var(--dim)">No camera detected on this building in the street photos checked.</span>'],
         ['CONTACT FROM', esc(b.contact_source)],
         ['LISTED BY', `${esc(b.source || 'OpenStreetMap')} ${link(b.osm_url, 'open entry')}`],
       ])}</div>
@@ -823,6 +865,8 @@
     $('finder').hidden = true;
     clearInterval(state.finderTimer);
     clearInterval(state.finderClock);
+    clearTimeout(state.diveTimer);
+    $('mapwrap').classList.remove('diving');
   }
   function showFinder(t) {
     if (!t.img) return;
@@ -857,7 +901,8 @@
     $('reticle-text').textContent = t.live ? 'ACQUIRING FEED' : 'ACQUIRING TARGET';
     map.flyTo({ center: [t.lon, t.lat], zoom: t.zoom || 19.2, pitch: state.three ? 66 : 0, bearing: t.bearing == null ? map.getBearing() : t.bearing, duration: 2000, curve: 1.5, essential: true });
     clearTimeout(state.diveTimer);
-    state.diveTimer = setTimeout(() => { wrap.classList.remove('diving'); showFinder(t); }, 2050);
+    const want = state.sel && `${state.sel.type}:${state.sel.id}`;
+    state.diveTimer = setTimeout(() => { wrap.classList.remove('diving'); if (!state.sel || `${state.sel.type}:${state.sel.id}` === want) showFinder(t); }, 2050);
   }
   function diveTarget(type, id) {
     const d = state.data;
@@ -915,12 +960,18 @@
   async function review(verdict) {
     const p = selectedPremises();
     if (!p) return;
+    const prev = p.review;
     const next = p.review === verdict ? 'unreviewed' : verdict;
     p.review = next;
     renderAll();
     try {
-      await fetch('/api/review', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: state.id, premises_id: p.id, review: next }) });
-    } catch (e) { /* the local state already reflects the choice */ }
+      const res = await fetch('/api/review', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: state.id, premises_id: p.id, review: next }) });
+      if (!res.ok) throw new Error('not saved');
+    } catch (e) {
+      p.review = prev; renderAll();
+      const ln = document.createElement('div'); ln.className = 'ln warn'; ln.textContent = 'Review not saved (is the sweep still in memory?).';
+      $('feed').appendChild(ln);
+    }
   }
 
   $('tablewrap').addEventListener('click', (e) => {
@@ -941,12 +992,93 @@
     }
     const th = e.target.closest('[data-ev]');
     if (th) { state.evIndex = Number(th.dataset.ev); renderDetail(); renderMap(); return; }
+    const go = e.target.closest('[data-goto]');
+    if (go) return select('premises', go.dataset.goto, true);
     const op = e.target.closest('[data-open]');
     if (op && op.dataset.open) window.open(op.dataset.open, '_blank', 'noopener');
   });
   document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => setTab(t.dataset.tab)));
   $('finder-close').addEventListener('click', (e) => { e.stopPropagation(); hideFinder(); });
   $('finder-view').addEventListener('click', () => { const u = $('finder').dataset.open; if (u) window.open(u, '_blank', 'noopener'); });
+
+  // ------------------------------------------------------------------ evidence plan
+  function rankedCameras(d) {
+    // Every camera that plausibly saw the crash, best first, with what to show for it.
+    const out = [];
+    d.premises.filter((p) => p.review !== 'rejected').forEach((p) => {
+      const v = sawOf(p);
+      if (v === 'likely' || v === 'possible') out.push({ kind: 'premises', id: p.id, lat: p.cameras[0].lat, lon: p.cameras[0].lon, v, dist: p.distance_m, img: p.cameras[0].evidence_url, title: `${p.id} · ${p.cameras[0].camera_type.replace(/_/g, ' ').toUpperCase()}`, sub: p.address_text || 'address unresolved', tone: '' });
+    });
+    d.street_cameras.forEach((c, i) => { const v = (c.saw || {}).verdict; if (v === 'likely' || v === 'possible') out.push({ kind: 'street', id: String(i), lat: c.lat, lon: c.lon, v, dist: (c.saw || {}).distance_m, img: c.evidence_url, title: 'STREET FURNITURE', sub: `${c.camera_type.replace(/_/g, ' ')} camera`, tone: 'violet' }); });
+    d.public_cameras.forEach((c) => { const v = (c.saw || {}).verdict; if (v === 'likely' || v === 'possible') out.push({ kind: 'public', id: c.id, lat: c.lat, lon: c.lon, v, dist: c.distance_m, img: c.image_url, live: true, title: `PUBLIC · ${c.agency.toUpperCase()}`, sub: c.name, tone: 'violet' }); });
+    const rank = { likely: 0, possible: 1 };
+    return out.sort((a, b) => (rank[a.v] - rank[b.v]) || (a.dist - b.dist));
+  }
+
+  function evidencePlan(d) {
+    const live = d.premises.filter((p) => p.review !== 'rejected');
+    const likelyPrem = live.filter((p) => sawOf(p) === 'likely');
+    const otherPrem = live.filter((p) => sawOf(p) !== 'likely');
+    const agencies = [...new Set(d.public_cameras.map((c) => c.agency))];
+    const steps = [];
+    if (likelyPrem.length) steps.push({ cls: 'urgent', when: 'TODAY · URGENT', title: 'Preservation letters to cameras that likely saw the crash', items: likelyPrem.map((p) => `${p.id} — ${p.address_text || 'address unresolved'}${p.parcel && p.parcel.owner_mailing_address ? `  (owner also at ${p.parcel.owner_mailing_address})` : ''}`) });
+    if (agencies.length) steps.push({ when: 'TODAY', title: 'Public-records / preservation request to the roads authority', items: agencies.map((a) => { const n = d.public_cameras.filter((c) => c.agency === a).length; const l = d.public_cameras.filter((c) => c.agency === a && (c.saw || {}).verdict === 'likely').length; return `${a} — ${plural(n, 'camera')}${l ? `, ${l} with a clear view of the crash` : ''}`; }) });
+    if (otherPrem.length) steps.push({ when: 'WITHIN 48 H', title: 'Preservation letters to the other camera premises', items: otherPrem.map((p) => `${p.id} — ${p.address_text || 'address unresolved'} (${(SAW[sawOf(p)].label || 'camera').toLowerCase()})`) });
+    if (d.businesses.length) steps.push({ when: 'THIS WEEK', title: `Canvass all ${plural(d.businesses.length, 'business', 'businesses')} within ${Math.round(d.site.radius_m)} m`, items: ['Export List 1 and send the standard preservation letter to each. Many premises have a camera that is not visible from the street.'] });
+    steps.push({ cls: 'note', when: 'WHY NOW', title: 'The recordings are overwriting as you read this', items: ['Consumer DVRs and doorbell clouds keep roughly 7–30 days, some as little as 24–72 hours. Send the urgent letters the same day.'] });
+    return steps;
+  }
+
+  function openPlan() {
+    const d = state.data;
+    if (!d) return;
+    $('plan-site').textContent = d.site.label || `${d.site.lat.toFixed(5)}, ${d.site.lon.toFixed(5)}`;
+    const steps = evidencePlan(d);
+    $('plan-body').innerHTML = steps.map((st, i) => `
+      <div class="planstep ${st.cls || ''}">
+        <div class="when">${esc(st.when)}</div>
+        <div><h4>${st.cls === 'note' ? '' : `<span class="n">${i + 1}</span>`}${esc(st.title)}</h4><ul>${st.items.map((it) => `<li>${esc(it)}</li>`).join('')}</ul></div>
+      </div>`).join('');
+    $('planwrap').hidden = false;
+  }
+
+  // ------------------------------------------------------------------ reconstruction replay
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  async function replay() {
+    const d = state.data;
+    if (!d || state.replaying) return;
+    state.replaying = true;
+    state.userMoved = true;
+    hideFinder();
+    const btn = $('btn-replay'); btn.classList.add('on');
+    const cap = $('replaycap'), step = $('replaycap-step'), text = $('replaycap-text');
+    const show = (s, t) => { step.textContent = s; text.textContent = t; cap.hidden = false; };
+    const cams = rankedCameras(d);
+    try {
+      map.easeTo({ center: [d.site.lon, d.site.lat], zoom: 17.2, pitch: state.three ? 60 : 0, bearing: -25, duration: 1400 });
+      show('RECONSTRUCTION', 'Impact at the crash site'); await sleep(1500);
+      $('mapwrap').classList.add('diving'); await sleep(700); $('mapwrap').classList.remove('diving');
+      if (!cams.length) {
+        show('NO CAMERA WITH A CLEAR VIEW', 'Canvass every business within the radius — see the Evidence Plan');
+        await sleep(2600);
+      } else {
+        show('RECONSTRUCTION', `${cams.length} camera${cams.length > 1 ? 's' : ''} could have captured it`); await sleep(1400);
+        for (let i = 0; i < cams.length && state.replaying; i++) {
+          const c = cams[i];
+          map.getSource('replayline').setData(fc([feat('LineString', [[c.lon, c.lat], [d.site.lon, d.site.lat]])]));
+          map.easeTo({ center: [(c.lon + d.site.lon) / 2, (c.lat + d.site.lat) / 2], zoom: 17.8, duration: 1100 });
+          show(`CAMERA ${i + 1} OF ${cams.length} · ${(SAW[c.v].label || '').toUpperCase()}`, `${c.title} — ${c.sub}${c.dist != null ? ` · ${Math.round(c.dist)} m` : ''}`);
+          showFinder({ img: safeUrl(c.img), live: c.live, tone: c.tone, title: c.title, sub: c.sub, lon: c.lon, lat: c.lat, open: safeUrl(c.img) });
+          await sleep(2300);
+        }
+      }
+    } finally {
+      map.getSource('replayline') && map.getSource('replayline').setData(EMPTY);
+      cap.hidden = true; btn.classList.remove('on'); state.replaying = false;
+      hideFinder();
+      if (state.data) openPlan();
+    }
+  }
 
   // ------------------------------------------------------------------ exports
   function csvRows() {
@@ -963,7 +1095,12 @@
   $('btn-csv').addEventListener('click', () => {
     if (!state.data) return;
     // Leading = + - @ are neutralised so a spreadsheet never runs map data as a formula.
-    const cell = (v) => { let s = String(v ?? ''); if (/^[=+\-@]/.test(s)) s = `'${s}`; return `"${s.replace(/"/g, '""')}"`; };
+    const cell = (v) => {
+      if (typeof v === 'number' || typeof v === 'boolean') return `"${v}"`;
+      let s = String(v ?? '');
+      if (/^[=+\-@\t\r\n]/.test(s)) s = `'${s}`; // neutralise spreadsheet formula injection
+      return `"${s.replace(/"/g, '""')}"`;
+    };
     const csv = csvRows().map((r) => r.map(cell).join(',')).join('\r\n');
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
@@ -982,9 +1119,12 @@
     const html = `<!doctype html><html><head><meta charset="utf-8"><title>Preservation pack ${esc(d.site.lat.toFixed(5))}, ${esc(d.site.lon.toFixed(5))}</title><style>${css}</style></head><body>
       <h1>Footage preservation pack</h1>
       <p class="m">Crash site ${esc(d.site.lat.toFixed(6))}, ${esc(d.site.lon.toFixed(6))}${d.site.label ? ` (near ${esc(d.site.label)})` : ''} · radius ${Math.round(d.site.radius_m)} m · generated ${esc(new Date().toISOString().slice(0, 16).replace('T', ' '))} UTC · public data only</p>
+      <h2>Evidence plan</h2>
+      ${evidencePlan(d).map((st, i) => `<div class="p"><b>${st.cls === 'note' ? '' : `${i + 1}. `}${esc(st.title)}</b> <span class="m">(${esc(st.when)})</span><ul>${st.items.map((it) => `<li>${esc(it)}</li>`).join('')}</ul></div>`).join('')}
       <h2>List 2. Premises with a visible camera (${prem.length})</h2>
       ${prem.length ? prem.map((p) => `<div class="p"><b>${esc(p.id)} · ${esc(p.address_text || 'Address unresolved')}</b> <span class="m">(${esc(p.review)}, ${pct(p.confidence)} confidence, ${fmtM(p.distance_m)} from the crash)</span>
         <img src="${esc(location.origin + p.cameras[0].evidence_url)}" alt="Evidence">
+        ${sawOf(p) === 'likely' ? '<div style="color:#1a7f37;font-weight:600">Likely captured the crash (clear line of sight) — priority.</div>' : ''}
         <div class="m">Camera: ${esc(p.cameras[0].camera_type.replace(/_/g, ' '))}. ${esc(p.cameras[0].what_i_see)} Address source: ${esc(p.address_source || 'none')}. Photo: ${esc(p.cameras[0].frame.viewer_url || '')}</div>
         ${p.parcel && p.parcel.owner_name ? `<div class="m">Owner of record: ${esc(p.parcel.owner_name)}${p.parcel.owner_mailing_address ? `, mails at ${esc(p.parcel.owner_mailing_address)}` : ''}</div>` : ''}
         ${p.flags.map((f) => `<div class="w">Check: ${esc(f)}</div>`).join('')}</div>`).join('') : '<p>No premises with a camera visible in street-level imagery.</p>'}
@@ -1015,12 +1155,26 @@
   async function poll() {
     clearTimeout(state.pollTimer);
     if (!state.id) return;
+    const id = state.id;
+    let payload = null, lost = false;
     try {
-      const res = await fetch(`/api/sweep/${encodeURIComponent(state.id)}?v=${state.version}`);
-      const payload = await res.json();
-      if (!payload.unchanged && payload.result) apply(payload);
-      else if (state.data && state.status === 'running') { state.data.elapsed_s += 0.7; $('n-clock').textContent = state.data.elapsed_s.toFixed(1); }
-    } catch (e) { /* server restarting: keep trying */ }
+      const res = await fetch(`/api/sweep/${encodeURIComponent(id)}?v=${state.version}`);
+      if (res.status === 404) lost = true;
+      else payload = await res.json();
+    } catch (e) { state.pollMisses = (state.pollMisses || 0) + 1; if (state.pollMisses > 8) lost = true; }
+    if (id !== state.id) return; // a different case was loaded while this was in flight
+    if (lost) {
+      if (state.status === 'running') {
+        state.status = 'done';
+        const ln = document.createElement('div'); ln.className = 'ln error'; ln.textContent = 'Sweep lost (server restarted). Run it again.';
+        $('feed').appendChild(ln);
+        renderTop();
+      }
+      return;
+    }
+    state.pollMisses = 0;
+    if (payload && !payload.unchanged && payload.result) apply(payload);
+    else if (state.data && state.status === 'running') { state.data.elapsed_s += 0.7; $('n-clock').textContent = state.data.elapsed_s.toFixed(1); }
     if (state.status === 'running') state.pollTimer = setTimeout(poll, 700);
     else loadCases();
   }
@@ -1035,7 +1189,7 @@
   function resetView() {
     state.sel = null; state.feedCount = 0; state.version = 0; state.userMoved = false; state.evIndex = 0; state.counters = {};
     $('feed').innerHTML = '';
-    state.items = []; state.seenCams = new Set();
+    state.items = []; state.seenCams = new Set(); state.fire = []; state.replaying = false; $('planwrap').hidden = true; $('replaycap').hidden = true;
     $('strip').innerHTML = ''; $('toasts').innerHTML = '';
     refreshBeacons();
     hideFinder();
@@ -1072,6 +1226,8 @@
       const res = await fetch(`/api/sweep/${encodeURIComponent(id)}`);
       const payload = await res.json();
       if (!payload.result) return;
+      clearTimeout(state.pollTimer);
+      state.status = 'done';
       resetView();
       const s = payload.result.site;
       $('coord').value = `${s.lat}, ${s.lon}`;
@@ -1122,6 +1278,10 @@
     renderMap();
   });
   $('btn-orbit').addEventListener('click', () => { state.orbit = !state.orbit; state.userMoved = false; $('btn-orbit').classList.toggle('on', state.orbit); });
+  $('btn-replay').addEventListener('click', replay);
+  $('btn-plan').addEventListener('click', openPlan);
+  $('plan-close').addEventListener('click', () => { $('planwrap').hidden = true; });
+  $('plan-print').addEventListener('click', () => { $('planwrap').hidden = true; $('btn-pack').click(); });
   $('btn-sat').addEventListener('click', () => {
     state.sat = !state.sat;
     $('btn-sat').classList.toggle('on', state.sat);
@@ -1156,6 +1316,8 @@
     loadCases();
     if (params.get('case')) loadCase(params.get('case'));
     else if (params.get('site')) { $('coord').value = params.get('site'); run(); }
+    if (params.has('plan')) setTimeout(openPlan, Number(params.get('plan')) || 1500);
+    if (params.has('replay')) setTimeout(replay, Number(params.get('replay')) || 2000);
   }
   boot();
 })();
