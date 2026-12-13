@@ -15,11 +15,12 @@ import re
 import threading
 import time
 import traceback
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 
 from . import config, dot, geocode, imagery, net, osm, vision, westkite
-from .geo import compass, destination, haversine_m, lateral_offset, point_in_polygon, ray_hit_polygon
+from .geo import compass, destination, haversine_m, point_in_polygon, ray_hit_polygon
 
 PUBLIC_RADIUS_M = 800.0       # traffic cameras sit on tall poles and see a long way
 MAX_CAMERA_RANGE_M = 90.0     # how far from the photographer a spotted camera can plausibly be
@@ -33,7 +34,7 @@ _jobs_lock = threading.Lock()
 
 class Job:
     def __init__(self, lat: float, lon: float, radius_m: float, max_images: int):
-        self.id = time.strftime("%Y%m%d-%H%M%S") + f"_{lat:.5f}_{lon:.5f}"
+        self.id = time.strftime("%Y%m%d-%H%M%S") + f"_{lat:.5f}_{lon:.5f}_{uuid.uuid4().hex[:4]}"
         self.lat, self.lon = lat, lon
         self.radius_m = radius_m
         self.max_images = max_images
@@ -176,6 +177,8 @@ def _merge_places(job: Job, businesses: list[dict], places: list[dict], area: os
             biz = _as_business(job, place, area)
             if biz["distance_m"] <= job.radius_m:
                 businesses.append(biz)
+                if biz not in area.businesses:
+                    area.businesses.append(biz)  # tenants and signage matching read this list
                 index[key] = biz
                 added += 1
             continue
@@ -309,11 +312,14 @@ def locate(det: dict, frame: dict, img_w: int, area: Optional[osm.Area]) -> dict
         return out
 
     ox, oy = area.frame.to_xy(frame["lat"], frame["lon"])
+    # A street photo geotagged inside a footprint means the GPS fix drifted: the trace is unsure.
+    inside = [b for b in area.buildings if point_in_polygon(ox, oy, b["xy"])]
+    skip = {b["id"] for b in inside}
     candidates: list[tuple[float, float, dict]] = []  # (offset, range, building)
     for offset in RAY_OFFSETS:
         best = None
         for b in area.buildings:
-            if point_in_polygon(ox, oy, b["xy"]):
+            if b["id"] in skip:
                 continue
             t = ray_hit_polygon(ox, oy, bearing + offset, b["xy"], MAX_CAMERA_RANGE_M)
             if t is not None and (best is None or t < best[0]):
@@ -335,22 +341,17 @@ def locate(det: dict, frame: dict, img_w: int, area: Optional[osm.Area]) -> dict
                 break
     if chosen is None and candidates:
         chosen = min(candidates, key=lambda c: (abs(c[0]), c[1]))
-        out["method"] = "line of sight from the photo position to the first building wall"
-        near = {c[2]["id"] for c in candidates if abs(c[0]) <= 8.0}
-        out["ambiguous"] = len(near) > 1
-
-    if chosen is None:
-        # No wall on the line of sight: take the building closest to the ray.
-        best = None
-        for b in area.buildings:
-            cx, cy = area.frame.to_xy(*b["centroid"])
-            along, across = lateral_offset(ox, oy, bearing, cx, cy)
-            if 0 < along <= MAX_CAMERA_RANGE_M and across <= 15.0 and (best is None or across < best[0]):
-                best = (across, along, b)
-        if best:
-            chosen = (0.0, best[1], best[2])
-            out["method"] = "nearest building to the line of sight"
-            out["ambiguous"] = True
+        # A wall reached only at the very edge of the fan, far away, is a guess: leave it unattributed.
+        if abs(chosen[0]) >= 12.0 and chosen[1] > 40.0:
+            chosen = None
+        else:
+            out["method"] = "line of sight from the photo position to the first building wall"
+            near = {c[2]["id"] for c in candidates}
+            out["ambiguous"] = len(near) > 1 or abs(chosen[0]) >= 8.0 or chosen[1] > 45.0
+    if chosen and inside:
+        out["ambiguous"] = True
+    # No wall on the line of sight means no premises: the sighting is reported as
+    # unattributed rather than pinned on whichever building happens to be nearby.
 
     if chosen:
         offset, rng, b = chosen
@@ -404,19 +405,40 @@ def _premises_address(job: Job, loc: dict) -> tuple[dict, str, Optional[dict]]:
     return dict(addr), source, parcel
 
 
+def _overlap(a, b) -> float:
+    """Intersection over the smaller box: 1.0 when one box sits inside the other."""
+    ix = min(a[2], b[2]) - max(a[0], b[0])
+    iy = min(a[3], b[3]) - max(a[1], b[1])
+    if ix <= 0 or iy <= 0:
+        return 0.0
+    smaller = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+    return (ix * iy) / smaller if smaller > 0 else 0.0
+
+
 def _process_frame(job: Job, frame: dict) -> list[dict]:
     """Scan one photo, verify each candidate, trace it to a building, write evidence."""
     job.frame_state(frame["id"], "scanning")
     img = vision.load_frame_image(frame)
     confirmed = []
     for cand in vision.scan(img):
-        det = vision.verify(img, cand)
-        if det:
+        try:
+            det = vision.verify(img, cand)
+        except vision.VisionError:
+            continue  # one unverifiable candidate must not discard the cameras already confirmed
+        if det and not any(_overlap(det["box"], other["box"]) > 0.5 for other in confirmed):
             confirmed.append(det)
     results = []
     for det in confirmed:
         loc = locate(det, frame, img.size[0], job.area)
-        public = det["mounted_on"] == "traffic_signal" or det["camera_type"] in ("traffic", "alpr")
+        # Only a camera on a building that the line of sight actually reaches is a premises.
+        # Signals, poles and anything that cannot be traced go to the street-furniture list.
+        if det["mounted_on"] in ("traffic_signal", "pole") or det["camera_type"] in ("traffic", "alpr"):
+            public, why = True, "on a signal or pole: likely the roads authority, or owner unclear"
+        elif loc["building"] is None:
+            public, why = True, "could not be traced to a building"
+        else:
+            public, why = False, ""
+        det["street_reason"] = why
         address, source, parcel = (dict(geocode.EMPTY), "", None) if public else _premises_address(job, loc)
         with job.lock:
             job._evidence_n += 1
@@ -449,7 +471,7 @@ def _integrate(job: Job, found: list[dict]) -> None:
                 "bearing": loc["bearing"], "range_m": loc["range_m"],
                 "box": list(det["box"]), "image_size": item.get("image_size"),
                 "lat": loc["point"][0], "lon": loc["point"][1],
-                "method": loc["method"], "ambiguous": loc["ambiguous"],
+                "method": loc["method"], "ambiguous": loc["ambiguous"], "street_reason": det.get("street_reason", ""),
                 "frame": {k: frame.get(k) for k in ("id", "lat", "lon", "captured", "viewer_url", "provider",
                                                     "attribution", "image_id")},
             }
@@ -654,11 +676,16 @@ def set_review(job_id: str, premises_id: str, review: str) -> bool:
         if job.status != "running":
             save_case(job)
         return True
+    if not re.fullmatch(r"[0-9A-Za-z._-]{8,80}", job_id or "") or ".." in job_id:
+        return False
     path = config.CASES_DIR / job_id / "case.json"
     if not path.is_file():
         return False
-    data = json.loads(path.read_text(encoding="utf-8"))
-    entry = next((p for p in data["result"]["premises"] if p["id"] == premises_id), None)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        entry = next((p for p in data["result"]["premises"] if p["id"] == premises_id), None)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
     if not entry:
         return False
     entry["review"] = review

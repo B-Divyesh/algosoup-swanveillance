@@ -16,6 +16,7 @@ Serves the web console and a small JSON API:
 from __future__ import annotations
 
 import json
+import math
 import mimetypes
 import sys
 import threading
@@ -41,7 +42,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):  # quiet: the console shows progress
-        if "/api/sweep/" not in (args[0] if args else ""):
+        if "/api/sweep/" not in str(args[0] if args else ""):
             sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
 
     # -- responses
@@ -113,16 +114,30 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(job.snapshot())
         self._json({"error": "not found"}, 404)
 
+    def _same_origin_json(self) -> bool:
+        """POSTs start work that costs money, so only the console itself may send them."""
+        local = {f"localhost:{config.PORT}", f"127.0.0.1:{config.PORT}"}
+        if (self.headers.get("Host") or "") not in local:
+            return False
+        origin = self.headers.get("Origin")
+        if origin and origin not in {f"http://{h}" for h in local}:
+            return False
+        return (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() == "application/json"
+
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if not self._same_origin_json():
+            return self._json({"error": "forbidden"}, 403)
         data = self._body()
         if path == "/api/sweep":
             try:
                 lat, lon = float(data["lat"]), float(data["lon"])
                 radius = float(data.get("radius_m", 100))
                 max_images = int(data.get("max_images", 24))
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, OverflowError):
                 return self._json({"error": "lat and lon are required numbers"}, 400)
+            if not all(math.isfinite(v) for v in (lat, lon, radius)):
+                return self._json({"error": "numbers must be finite"}, 400)
             if not (-90 <= lat <= 90 and -180 <= lon <= 180):
                 return self._json({"error": "coordinates out of range"}, 400)
             radius = min(max(radius, 30.0), 300.0)

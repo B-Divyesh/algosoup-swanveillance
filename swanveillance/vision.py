@@ -333,11 +333,15 @@ def verify(img: Image.Image, cand: dict) -> Optional[dict]:
     if refined:
         rx1, ry1, rx2, ry2 = refined
         mapped = (left + rx1 / scale, top + ry1 / scale, left + rx2 / scale, top + ry2 / scale)
-        # Keep the refined box only if it still overlaps the first-pass region.
-        ox = min(mapped[2], box[2]) - max(mapped[0], box[0])
-        oy = min(mapped[3], box[3]) - max(mapped[1], box[1])
-        if ox > 0 and oy > 0:
-            box = tuple(int(round(v)) for v in mapped)
+        # The verifier may have confirmed a different object that happens to be in the same
+        # crop (a real camera next to the floodlight we asked about). Accept only a box that
+        # lands on the candidate, allowing for the candidate box being loose by its own size.
+        bw, bh = box[2] - box[0], box[3] - box[1]
+        ox = min(mapped[2], box[2] + bw) - max(mapped[0], box[0] - bw)
+        oy = min(mapped[3], box[3] + bh) - max(mapped[1], box[1] - bh)
+        if ox <= 0 or oy <= 0:
+            return None
+        box = tuple(int(round(v)) for v in mapped)
     return {
         **cand,
         "box": box,
