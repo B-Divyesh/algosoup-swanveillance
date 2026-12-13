@@ -87,7 +87,13 @@ def main():
         rebuild_geometry(args, photos)
     else:
         Path("austin.json").write_bytes(SNAPSHOT.read_bytes())
-    fetch("voltaic.mp3", "https://incompetech.com/music/royalty-free/mp3-royaltyfree/Voltaic.mp3")
+    fetch("rock.mp3", "https://incompetech.com/music/royalty-free/mp3-royaltyfree/Iron%20Bacon.mp3")
+    for asset in ("kokoro-v1.0.onnx", "voices-v1.0.bin"):
+        fetch(
+            asset,
+            "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/"
+            + asset,
+        )
     fetch(
         "Inter.ttf",
         "https://raw.githubusercontent.com/google/fonts/main/ofl/inter/Inter%5Bopsz,wght%5D.ttf",

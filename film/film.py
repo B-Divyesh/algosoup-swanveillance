@@ -10,9 +10,10 @@ from pathlib import Path
 import skia as sk
 from PIL import Image, ImageOps
 from art import Frame, color, clamp, ease, pop, HOT, LIGHT, INK, GREY, WHITE
+from replay import Replay, BLUE
 
 D = json.loads(Path("austin.json").read_text())
-FPS, LENGTH = 30, 46
+FPS, LENGTH = 30, 56
 PAPER = "eeeee9"
 SILVER = "caccd0"
 photos = []
@@ -24,7 +25,7 @@ for key in D["photos"]:
     )
 
 
-class Shot(Frame):
+class Shot(Replay, Frame):
     def photo(self, i, x, y, w, h, zoom=1):
         im = photos[i % len(photos)]
         k = max(w / im.width(), h / im.height()) * zoom
@@ -42,18 +43,18 @@ class Shot(Frame):
         self.text("Swanveillance", 148, 97, 39, c)
         self.mono(f"{n:02}  /  {label}", 1834, 93, 24, c, 1)
         self.line(84, 1002, 1836, 1002, c, 0.24, 2)
-        self.line(84, 1002, 84 + 1752 * t / 42, 1002, HOT, 1, 4)
+        self.line(84, 1002, 84 + 1752 * t / 50, 1002, HOT, 1, 4)
 
     def hook(self, t):
-        self.photo([0, 2, 3, 5][min(3, int(t * 2))], 0, 0, 1920, 1080, 1.02 + 0.1 * t)
+        self.photo(2, 0, 0, 1920, 1080, 1.02 + 0.04 * t)
         self.box(0, 0, 1920, 1080, INK, 0.57)
         for y in range(0, 1080, 5):
             self.line(0, y, 1920, y, INK, 0.22)
         if t < 2:
             self.orb(104, 94, 12, HOT)
             self.mono("SOUTH CONGRESS   /   AUSTIN, TX", 141, 103, 26)
-            self.reveal("After a crash,", 960, 517, 166, t, 0, WHITE, 0.5)
-            self.reveal("who has video?", 960, 689, 166, t, 0.55, WHITE, 0.5)
+            self.reveal("Your firm needs", 960, 517, 158, t, 0, WHITE, 0.5)
+            self.reveal("the video.", 960, 689, 166, t, 0.32, WHITE, 0.5)
         else:
             u = t - 2
             for i in range(54):
@@ -63,8 +64,8 @@ class Shot(Frame):
                 if 0 < e < 1:
                     self.box(1920 * e - 85, y, 85, 20, HOT, 0.88)
             self.box(0, 0, 1920, 1080, INK, 0.72)
-            self.reveal("Recordings get", 960, 516, 146, u, 0, WHITE, 0.5)
-            self.reveal("overwritten.", 960, 686, 175, u, 0.41, HOT, 0.5)
+            self.reveal("Before it’s", 960, 516, 146, u, 0, WHITE, 0.5)
+            self.reveal("overwritten.", 960, 686, 175, u, 0.15, HOT, 0.5)
             for j in range(110):
                 self.box(
                     200 + 13.85 * j,
@@ -159,7 +160,7 @@ class Shot(Frame):
         self.city(t, 960, 540, 4.7 + e * 1.4 + 6 * z, 1 - 0.25 * z, 0.18 + 0.095 * t, 0)
         self.box(0, 0, 1920, 1080, INK, 0.78 - 0.22 * z)
         with self.at(960, 538 - 850 * z, 0.78 + 0.22 * e):
-            self.reveal("Drop a crash pin.", 0, -122, 118, t, 0.08, WHITE, 0.5)
+            self.reveal("Pin the crash site.", 0, -122, 118, t, 0.08, WHITE, 0.5)
             self.box(-621, -40, 1242, 170, PAPER, 1, 34)
             self.orb(-524, 44, 28, HOT, 1, 6)
             self.orb(-524, 44, 10, HOT)
@@ -201,8 +202,8 @@ class Shot(Frame):
         for i in range(45):
             self.box(0, 0, 10 + i * 19, 1080, INK, 0.064)
         self.frame(t + 12, 2, "SEARCH RADIUS")
-        self.reveal("Search", 94, 458, 135, t, 0.29)
-        self.reveal("outward.", 94, 590, 128, t, 0.44)
+        self.reveal("Search the", 94, 458, 117, t, 0.16)
+        self.reveal("block.", 94, 590, 128, t, 0.28)
         self.mono(
             f"{round(100 * pop(t, 0.29, 2.8)):03} m   /   AUSTIN",
             101,
@@ -219,8 +220,8 @@ class Shot(Frame):
         self.frame(16 + t, 3, "BUSINESS CONTACTS", True)
         self.mono("AUSTIN    /    100 m", 110, 285, 27, INK)
         self.text(str(round(45 * pop(t, 0, 1.42))), 84, 637, 421, INK, 640)
-        self.reveal("business listings", 106, 745, 83, t, 0.16, INK)
-        self.reveal("45 complete address fields", 110, 845, 46, t, 0.8, "55585c", 0, 460)
+        self.reveal("businesses", 106, 745, 91, t, 0.16, INK)
+        self.reveal("All with mailing addresses.", 110, 845, 46, t, 0.8, "55585c", 0, 460)
         for i, (name, dist) in enumerate(
             [
                 ("Imogene and Willie", 5),
@@ -238,13 +239,15 @@ class Shot(Frame):
                 self.orb(65, 68, 28, HOT if hi else PAPER)
                 self.mono(f"{i + 1:02}", 65, 76, 21, c, 0.5)
                 self.text(name, 123, 63, 43, c)
-                self.mono("S CONGRESS AVE   /   AUSTIN, TX", 125, 102, 21, c, 0, 0.71)
+                number = (1401, 1401, 1401, 1333, 1400)[i]
+                address = f"{number} S Congress Ave, Austin, TX 78704"
+                self.mono(address, 125, 104, 24, c, 0, 0.84)
                 self.mono(f"{dist} m", 867, 80, 28, c, 1)
         self.mono("WEST KITE    +    OPENSTREETMAP", 1811, 958, 21, INK, 1)
 
     def strip(self, t):
-        self.frame(t + 20, 4, "STREET IMAGERY")
-        self.reveal("24 street views.", 960, 278, 113, t, 0, WHITE, 0.5)
+        self.frame(t + 20, 4, "24 STREET PHOTOS   /   VISION OFF IN THIS RUN")
+        self.reveal("Check for cameras.", 960, 278, 110, t, 0, WHITE, 0.5)
         u = pop(t, 0, 1.32) + ease(t, 1.56, 0.68) + ease(t, 2.79, 0.64)
         for j in range(-1, 6):
             v = j - u
@@ -312,7 +315,7 @@ class Shot(Frame):
         self.mono("ILLUSTRATION   /   VISION OFF IN THIS RUN", 1353, 968, 23, LIGHT, 0.5)
 
     def agencies(self, t):
-        self.frame(28 + t, 6, "PUBLIC CAMERAS")
+        self.frame(24 + t, 5, "CITY CAMERA DIRECTORY")
         self.light(570, 550, 612, "a93a15", 0.35)
         with self.at(556, 557, 1.65 - 0.65 * pop(t, 0, 1.23), -11 + 3 * t):
             for j in range(1, 9):
@@ -335,15 +338,80 @@ class Shot(Frame):
         self.mono("CITY OF AUSTIN    /    800 m", 1072, 290, 26, LIGHT)
         self.reveal("8 public", 1062, 454, 126, t, 0.05)
         self.reveal("cameras.", 1062, 588, 126, t, 0.19)
-        self.reveal("Ask the agency if it", 1074, 746, 55, t, 0.82, SILVER, 0, 460)
-        self.reveal("kept a recording.", 1074, 811, 55, t, 0.98, SILVER, 0, 460)
+        self.reveal("The closest is 91 m", 1074, 746, 55, t, 0.82, SILVER, 0, 460)
+        self.reveal("from the pin.", 1074, 811, 55, t, 0.98, SILVER, 0, 460)
+
+    def directory(self, t):
+        self.city(t, 633, 347, 5.6, 0.88, 0.04 * t, 0)
+        self.box(0, 0, 1920, 1080, INK, 0.45)
+        self.frame(28 + t, 6, "PUBLIC IP CAMERA   /   OFFICIAL LINK")
+        for i, (x, y) in enumerate([(0, 0), D["cameras"][0]]):
+            a, b = (
+                633 + 5.6 * (x * cos(0.04 * t) - y * sin(0.04 * t)),
+                347 + 4.928 * (y * cos(0.04 * t) + x * sin(0.04 * t)),
+            )
+            if i:
+                for j in range(round(24 * pop(t, 0, 0.64))):
+                    self.orb(633 + (a - 633) * j / 24, 347 + (b - 347) * j / 24, 4, WHITE)
+                self.light(a, b, 220, HOT, 0.7)
+                self.orb(a, b, 78 + 40 * ease(t % 1), HOT, 1 - ease(t % 1), 3)
+                self.orb(a, b, 52, HOT)
+                self.logo(a, b, 29, WHITE)
+                self.box(a + 71, b - 34, 154, 69, INK, 1, 14)
+                self.mono("91 m", a + 147, b + 12, 33, WHITE, 0.5)
+            else:
+                self.orb(a, b, 25, HOT)
+                self.orb(a, b, 9, WHITE)
+                self.mono("CRASH SITE", a, b - 61, 27, WHITE, 0.5)
+        e = pop(t, 0.04, 0.69)
+        with self.at(897 + 980 * (1 - e), 195):
+            self.box(0, 0, 928, 702, PAPER, 1, 32)
+            self.mono("CITY OF AUSTIN   /   NEAREST CAMERA", 60, 90, 29, INK)
+            self.text("Congress Ave", 54, 213, 90, INK)
+            self.text("& Elizabeth St", 54, 309, 90, INK)
+            self.line(60, 361, 861, 361, INK, 0.22, 2)
+            self.mono("PUBLIC FEED ADDRESS", 62, 444, 27, INK)
+            hi = ease(t, 1.6, 0.24)
+            self.box(57, 474, 809, 106, INK, 1, 14)
+            self.box(57, 474, 809 * hi, 106, HOT, 1, 14)
+            self.mono("cctv.austinmobility.io", 94, 542, 43, INK if hi > 0.8 else WHITE)
+            self.path([(784, 507), (820, 507), (820, 543)], WHITE, 1, 5, False)
+            self.line(820, 507, 779, 548, WHITE, 1, 5)
+            self.text("Recording history unknown", 62, 648, 39, INK, 460)
+        self.mono("© OpenStreetMap contributors", 98, 961, 21)
+
+    def plan(self, t):
+        self.frame(t + 40, 8, "EVIDENCE PLAN   /   EXAMPLE")
+        self.reveal("Who to call first", 100, 274, 108, t, 0.01)
+        for j, (c, title, request, reason) in enumerate(
+            [
+                (HOT, "Corner shop", "Ask for the minute before impact.", "Check the approach."),
+                (
+                    BLUE,
+                    "Austin Transportation",
+                    "Ask if the city kept a recording.",
+                    "Check the impact.",
+                ),
+            ]
+        ):
+            e = pop(t, 0.16 + j * 0.29, 0.82)
+            active = j == int(t >= 2.92)
+            with self.at(99 + 1870 * (1 - e), 344 + 272 * j):
+                self.box(0, 0, 1721, 241, "22252a", 1, 24)
+                self.box(0, 0, 1721, 241, c, 1 if active else 0.12, 24, 3)
+                self.orb(106, 119, 54, c)
+                self.text("AB"[j], 106, 138, 53, INK, 760, 0.5)
+                self.text(title, 206, 104, 60)
+                self.text(request, 208, 175, 45, SILVER, 460)
+                self.text(reason, 1658, 140, 49, c, 640, 1)
+        self.mono("SUGGESTED REQUESTS ONLY   /   NOTHING SENT", 108, 946, 27, LIGHT)
 
     def pack(self, t):
         self.c.clear(color(PAPER))
-        self.frame(32 + t, 7, "PRESERVATION PACK", True)
-        self.reveal("Review.", 100, 414, 137, t, 0, INK)
-        self.reveal("Export.", 100, 559, 137, t, 0.53, INK)
-        self.reveal("Act fast.", 100, 704, 137, t, 1.03, HOT)
+        self.frame(46 + t, 9, "PRESERVATION PACK", True)
+        self.reveal("Ask them", 100, 414, 132, t, 0, INK)
+        self.reveal("to save the", 100, 559, 132, t, 0.35, INK)
+        self.reveal("footage.", 100, 704, 132, t, 0.72, HOT)
         self.mono("NO AUTOMATIC OUTREACH", 109, 842, 28, INK)
         for j in (2, 1, 0):
             e = pop(t, 0.18 * (2 - j), 0.91)
@@ -406,7 +474,7 @@ class Shot(Frame):
         self.logo(960, 172, 62)
         self.text("Swanveillance", 960, 344, 110, WHITE, 640, 0.5)
         self.mono(
-            "VOLTAIC  /  KEVIN MACLEOD  /  INCOMPETECH.COM  /  EDITED", 960, 494, 29, LIGHT, 0.5
+            "IRON BACON  /  KEVIN MACLEOD  /  INCOMPETECH.COM  /  MIXED", 960, 494, 29, LIGHT, 0.5
         )
         self.mono("https://creativecommons.org/licenses/by/4.0/", 960, 548, 28, WHITE, 0.5)
         self.mono(
@@ -430,30 +498,36 @@ class Shot(Frame):
 
     def draw(self, t):
         shots = [
+            self.opening,
             self.hook,
-            self.identity,
             self.pin,
             self.sweep,
             self.lists,
             self.strip,
-            self.vision,
             self.agencies,
-            self.pack,
-            self.sites,
-            lambda u: self.identity(u, True),
+            self.directory,
         ]
-        if t >= 42:
-            self.credits(t - 42)
+        if t >= 52:
+            self.credits(t - 52)
             return
-        shots[int(t // 4)](t % 4)
-        for cut in (4, 16, 32, 40):
+        if t >= 50:
+            self.identity((t - 50) * 1.34, True)
+        elif t >= 46:
+            self.pack(t - 46)
+        elif t >= 40:
+            self.plan(t - 40)
+        elif t >= 32:
+            self.replay(t - 32)
+        else:
+            shots[int(t // 4)](t % 4)
+        for cut in (4, 16, 32, 40, 50):
             if -0.3 < t - cut < 0.24:
                 x = -680 + 3100 * ease(t, cut - 0.3, 0.54)
                 with self.at(x, 540, 1, 12):
                     self.box(-300, -830, 530, 1660, HOT)
                     self.box(-328, -830, 14, 1660, HOT)
                     self.box(230, -830, 86, 1660, WHITE)
-        for cut in (8, 20, 24, 28, 36):
+        for cut in (8, 20, 24, 28, 46):
             if 0 <= t - cut < 0.18:
                 self.box(0, 0, 1920, 1080, WHITE, 0.34 * (1 - pop(t, cut, 0.18)))
 
@@ -515,7 +589,7 @@ if __name__ == "__main__":
             f.draw(float(arg))
             f.save(f"shot-{arg}.png")
     else:
-        cuts = [*range(0, 41, 4), 42, LENGTH]
+        cuts = [*range(0, 41, 4), 43, 46, 50, 52, LENGTH]
         with mp.Pool(4) as pool:
             parts = pool.map(render, zip(cuts, cuts[1:]))
         Path("parts.txt").write_text("".join(f"file '{part}'\n" for part in parts))
